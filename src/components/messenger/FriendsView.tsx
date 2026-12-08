@@ -5,7 +5,6 @@ import {
   query,
   where,
   getDocs,
-  addDoc,
   updateDoc,
   doc,
   deleteDoc,
@@ -14,11 +13,23 @@ import {
   OperationType
 } from '../../lib/firebase';
 import { isSupabaseConfigured, initSupabaseRuntime } from '../../lib/supabase';
-import { fetchSupabaseUserProfiles, isLegacyTestAccount, isUserCurrentlyOnline } from '../../lib/supabaseSync';
-import { getCollectionData, hydrateStandaloneFromSupabase } from '../../lib/standaloneApi';
+import {
+  fetchSupabaseUserProfiles,
+  isLegacyTestAccount,
+  isUserCurrentlyOnline,
+  formatLastSeenStatus
+} from '../../lib/supabaseSync';
+import { getCollectionData, saveCollectionData, hydrateStandaloneFromSupabase } from '../../lib/standaloneApi';
+import { sendFriendRequestOnce, acceptFriendRequestComplete } from '../../lib/socialActions';
 import { chatStore } from '../../lib/chatStore';
-import { canViewProfilePhoto, canViewBio, canViewLastSeen } from '../../lib/privacyUtils';
+import {
+  canViewProfilePhoto,
+  canViewBio,
+  canViewLastSeen,
+  isPermanentOwnerAccount
+} from '../../lib/privacyUtils';
 import { AvatarPreviewModal, AvatarPreviewTarget } from '../common/AvatarPreviewModal';
+import { OwnerBadge } from '../common/OwnerBadge';
 import { FriendRequest, Friendship, UserProfile } from '../../types';
 import {
   Search,
@@ -76,6 +87,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
   const [allMembers, setAllMembers] = useState<UserProfile[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [busyActionIds, setBusyActionIds] = useState<Record<string, boolean>>({});
   const [dpPreviewTarget, setDpPreviewTarget] = useState<AvatarPreviewTarget | null>(null);
   const [, setPresenceTick] = useState(0);
 
@@ -105,6 +117,14 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     const unsub = onSnapshot(q, snap => {
       const list: FriendRequest[] = [];
       snap.forEach((d: any) => list.push({ id: d.id, ...(d.data() as Omit<FriendRequest, 'id'>) }));
+      const profiles = getCollectionData<UserProfile>('userProfiles');
+      list.sort((a, b) => {
+        const aOwner = isPermanentOwnerAccount(profiles.find(p => p.uid === a.senderId) || { uid: a.senderId });
+        const bOwner = isPermanentOwnerAccount(profiles.find(p => p.uid === b.senderId) || { uid: b.senderId });
+        if (aOwner && !bOwner) return -1;
+        if (!aOwner && bOwner) return 1;
+        return 0;
+      });
       setIncomingRequests(list);
     });
     return () => unsub();
@@ -120,38 +140,50 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     const unsub = onSnapshot(q, snap => {
       const list: FriendRequest[] = [];
       snap.forEach((d: any) => list.push({ id: d.id, ...(d.data() as Omit<FriendRequest, 'id'>) }));
+      const profiles = getCollectionData<UserProfile>('userProfiles');
+      list.sort((a, b) => {
+        const aOwner = isPermanentOwnerAccount(profiles.find(p => p.uid === a.receiverId) || { uid: a.receiverId });
+        const bOwner = isPermanentOwnerAccount(profiles.find(p => p.uid === b.receiverId) || { uid: b.receiverId });
+        if (aOwner && !bOwner) return -1;
+        if (!aOwner && bOwner) return 1;
+        return 0;
+      });
       setOutgoingRequests(list);
     });
     return () => unsub();
   }, [currentUserId]);
 
-  // Load friends
+  // Load friends (and auto-heal missing profiles from Supabase / friendRequests so accepted friends always appear)
   useEffect(() => {
     const q = query(
       collection(db, 'friendships'),
       where('users', 'array-contains', currentUserId)
     );
     const unsub = onSnapshot(q, async snap => {
-      const friendIds: string[] = [];
+      const friendIdSet = new Set<string>();
       snap.forEach((d: any) => {
         const data = d.data() as Friendship;
-        const other = data.users.find(u => u !== currentUserId);
-        if (other) friendIds.push(other);
+        const other = Array.isArray(data.users)
+          ? data.users.find(u => u !== currentUserId)
+          : data.user1Id === currentUserId
+          ? data.user2Id
+          : data.user1Id;
+        if (other && other !== currentUserId) friendIdSet.add(other);
       });
+      const friendIds = Array.from(friendIdSet);
 
       if (friendIds.length === 0) {
         setFriends([]);
         return;
       }
 
-      // Fetch profiles of friends (local + Supabase fallback)
       try {
         const userProfilesSnap = await getDocs(collection(db, 'userProfiles'));
         const profileMap = new Map<string, UserProfile>();
         userProfilesSnap.forEach(d => {
           const pData = d.data() as UserProfile;
           const key = pData?.uid || d.id;
-          if (friendIds.includes(d.id) || (pData?.uid && friendIds.includes(pData.uid))) {
+          if (friendIdSet.has(d.id) || (pData?.uid && friendIdSet.has(pData.uid))) {
             profileMap.set(key, pData);
           }
         });
@@ -161,14 +193,66 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
           if (isSupabaseConfigured) {
             const suUsers = await fetchSupabaseUserProfiles();
             suUsers.forEach(u => {
-              if (friendIds.includes(u.uid) && !profileMap.has(u.uid)) {
+              if (friendIdSet.has(u.uid) && !profileMap.has(u.uid)) {
                 profileMap.set(u.uid, u);
               }
             });
           }
         }
 
-        setFriends(Array.from(profileMap.values()));
+        // Fallback from accepted friendRequests if directory profile wasn't cached yet
+        if (profileMap.size < friendIds.length) {
+          const allReqs = getCollectionData<FriendRequest>('friendRequests');
+          friendIds.forEach(fid => {
+            if (profileMap.has(fid)) return;
+            const reqMatch = allReqs.find(
+              r =>
+                (r.senderId === fid && r.receiverId === currentUserId) ||
+                (r.senderId === currentUserId && r.receiverId === fid)
+            );
+            profileMap.set(fid, {
+              uid: fid,
+              displayName:
+                reqMatch && reqMatch.senderId === fid
+                  ? reqMatch.senderName
+                  : `Member ${fid.slice(0, 6)}`,
+              username:
+                reqMatch && reqMatch.senderId === fid
+                  ? reqMatch.senderUsername
+                  : `user_${fid.slice(0, 6)}`,
+              photoURL: reqMatch && reqMatch.senderId === fid ? reqMatch.senderPhoto || '' : '',
+              bio: 'Encrypted ERROREX Contact',
+              isOnline: true,
+              createdAt: new Date().toISOString()
+            });
+          });
+        }
+
+        const loadedFriends = Array.from(profileMap.values()).sort((a, b) => {
+          const aOwner = isPermanentOwnerAccount(a);
+          const bOwner = isPermanentOwnerAccount(b);
+          if (aOwner && !bOwner) return -1;
+          if (!aOwner && bOwner) return 1;
+          return (a.displayName || '').localeCompare(b.displayName || '');
+        });
+        setFriends(loadedFriends);
+
+        // Keep Contacts Book synced with every accepted friend on both sender & receiver devices
+        const existingContacts = chatStore.getContacts();
+        loadedFriends.forEach(fr => {
+          if (!fr.username) return;
+          const alreadyInContacts = existingContacts.some(
+            c => c.username.toLowerCase() === fr.username.toLowerCase()
+          );
+          if (!alreadyInContacts) {
+            chatStore.addContact({
+              name: fr.displayName,
+              username: fr.username,
+              bio: fr.bio,
+              photoURL: fr.photoURL
+            });
+          }
+        });
       } catch (err) {
         console.error('Error loading friend profiles:', err);
       }
@@ -232,6 +316,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
       }
 
       const sorted = Array.from(mergedMap.values()).sort((a, b) => {
+        const aOwner = isPermanentOwnerAccount(a);
+        const bOwner = isPermanentOwnerAccount(b);
+        if (aOwner && !bOwner) return -1;
+        if (!aOwner && bOwner) return 1;
         const aOnline = isUserCurrentlyOnline(a);
         const bOnline = isUserCurrentlyOnline(b);
         if (aOnline && !bOnline) return -1;
@@ -280,74 +368,76 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     await loadAllWebsiteMembers(true);
   };
 
-  // Send Friend Request
+  // Send Friend Request (strictly once per pair; auto-accepts if incoming request already exists)
   const handleSendFriendRequest = async (targetUser: UserProfile) => {
-    // Check if already friends
+    if (busyActionIds[targetUser.uid]) return;
     if (friends.some(f => f.uid === targetUser.uid)) {
       setActionNotice(`You are already friends with ${targetUser.displayName}.`);
       return;
     }
-    // Check if request already sent
     if (outgoingRequests.some(r => r.receiverId === targetUser.uid)) {
       setActionNotice(`Friend request already sent to ${targetUser.displayName}.`);
       return;
     }
 
+    setBusyActionIds(prev => ({ ...prev, [targetUser.uid]: true }));
     try {
-      await addDoc(collection(db, 'friendRequests'), {
+      const res = await sendFriendRequestOnce({
         senderId: currentUserId,
         senderName: currentUserProfile?.displayName || 'User',
         senderUsername: currentUserProfile?.username || 'member',
         senderPhoto: currentUserProfile?.photoURL || '',
-        receiverId: targetUser.uid,
-        status: 'pending',
-        createdAt: new Date().toISOString()
+        receiverUser: targetUser
       });
-      setActionNotice(`Friend request sent to ${targetUser.displayName}!`);
+      if (res.outcome === 'auto_accepted') {
+        setActionNotice(`You and ${targetUser.displayName} are now friends!`);
+      } else if (res.outcome === 'already_pending') {
+        setActionNotice(`Friend request already sent to ${targetUser.displayName}.`);
+      } else if (res.outcome === 'already_friends') {
+        setActionNotice(`You are already friends with ${targetUser.displayName}.`);
+      } else {
+        setActionNotice(`Friend request sent to ${targetUser.displayName}!`);
+      }
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'friendRequests');
+    } finally {
+      setBusyActionIds(prev => ({ ...prev, [targetUser.uid]: false }));
     }
   };
 
-  // Accept Friend Request
+  // Accept Friend Request (one-click complete acceptance across requests, friendships & contacts)
   const handleAcceptRequest = async (req: FriendRequest) => {
+    if (busyActionIds[req.id]) return;
+    setBusyActionIds(prev => ({ ...prev, [req.id]: true }));
     try {
-      // 1. Update request status
-      await updateDoc(doc(db, 'friendRequests', req.id), {
-        status: 'accepted'
-      });
-      // Also resolve any reverse/duplicate pending request between the same pair
-      const relatedPending = getCollectionData<FriendRequest>('friendRequests').filter(
-        r =>
-          r.id !== req.id &&
-          r.status === 'pending' &&
-          ((r.senderId === req.senderId && r.receiverId === req.receiverId) ||
-            (r.senderId === req.receiverId && r.receiverId === req.senderId))
-      );
-      for (const rel of relatedPending) {
-        await updateDoc(doc(db, 'friendRequests', rel.id), { status: 'accepted' });
-      }
-      // 2. Create friendship document
-      await addDoc(collection(db, 'friendships'), {
-        user1Id: req.senderId,
-        user2Id: req.receiverId,
-        users: [req.senderId, req.receiverId],
-        createdAt: new Date().toISOString()
-      });
-      setActionNotice(`You are now friends with ${req.senderName}!`);
+      const matchedMember = allMembers.find(m => m.uid === req.senderId);
+      await acceptFriendRequestComplete(req, currentUserId, matchedMember);
+      setActionNotice(`You are now friends with ${req.senderName}! Ready to chat.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `friendRequests/${req.id}`);
+    } finally {
+      setBusyActionIds(prev => ({ ...prev, [req.id]: false }));
     }
   };
 
   // Reject Request
   const handleRejectRequest = async (req: FriendRequest) => {
+    if (busyActionIds[req.id]) return;
+    setBusyActionIds(prev => ({ ...prev, [req.id]: true }));
     try {
+      const allReqs = getCollectionData<FriendRequest & { updatedAt?: string }>('friendRequests');
+      const nowIso = new Date().toISOString();
+      saveCollectionData(
+        'friendRequests',
+        allReqs.map(r => (r.id === req.id ? { ...r, status: 'rejected' as const, updatedAt: nowIso } : r))
+      );
       await updateDoc(doc(db, 'friendRequests', req.id), {
         status: 'rejected'
       });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `friendRequests/${req.id}`);
+    } finally {
+      setBusyActionIds(prev => ({ ...prev, [req.id]: false }));
     }
   };
 
@@ -365,7 +455,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
       className={
         embedded
           ? 'flex-1 min-w-0 flex flex-col select-none'
-          : 'flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-3 sm:p-5 md:p-6 overflow-y-auto transition-colors'
+          : 'flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors'
       }
     >
       <div className={embedded ? 'w-full flex flex-col flex-1 min-w-0' : 'w-full max-w-6xl mx-auto flex flex-col flex-1 min-w-0'}>
@@ -434,20 +524,20 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
       {/* Subtab 1: Friends List */}
       {activeSubTab === 'friends' && (
-        <div className="mt-4 flex-1">
+        <div className="mt-2.5 sm:mt-4 flex-1">
           {friends.length === 0 ? (
-            <div className="text-center py-16 text-neutral-500">
-              <UserCheck className="w-10 h-10 mx-auto mb-2 opacity-30 text-[var(--accent-primary)]" />
+            <div className="text-center py-12 text-neutral-500">
+              <UserCheck className="w-9 h-9 mx-auto mb-2 opacity-30 text-[var(--accent-primary)]" />
               <p className="text-xs">No friends added yet.</p>
               <button
                 onClick={() => setActiveSubTab('directory')}
-                className="mt-3 text-xs text-[var(--accent-primary)] hover:underline"
+                className="mt-2.5 text-xs text-[var(--accent-primary)] hover:underline"
               >
                 Search directory to connect with users
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 sm:gap-3">
               {friends.map(friend => {
                 const allowPhoto = canViewProfilePhoto(
                   currentUserId,
@@ -479,13 +569,18 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                 const onlineNow = allowOnline ? isUserCurrentlyOnline(friend) : false;
                 const visiblePhoto = allowPhoto ? friend.photoURL : undefined;
                 const visibleBio = allowBio ? friend.bio || 'Available on ERROREX' : null;
+                const isFriendOwner = isPermanentOwnerAccount(friend);
 
                 return (
                   <div
                     key={friend.uid}
-                    className="p-3.5 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex items-center justify-between gap-3 hover:border-[var(--accent-primary)] transition-all shadow-sm min-w-0"
+                    className={`p-2.5 sm:p-3.5 rounded-xl sm:rounded-2xl border flex items-center justify-between gap-2 sm:gap-3 hover:border-[var(--accent-primary)] transition-all shadow-sm min-w-0 ${
+                      isFriendOwner
+                        ? 'bg-[var(--accent-surface)]/45 border-[var(--accent-primary)]/70'
+                        : 'bg-[var(--bg-card)] border-[var(--accent-border)]'
+                    }`}
                   >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                       <button
                         type="button"
                         onClick={() =>
@@ -495,12 +590,14 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                             photoURL: visiblePhoto || null,
                             bio: visibleBio,
                             isOnline: onlineNow,
+                            lastSeen: friend.lastSeen || null,
                             showOnlineStatus: allowOnline,
                             photoHiddenByPrivacy: !allowPhoto,
-                            bioHiddenByPrivacy: !allowBio
+                            bioHiddenByPrivacy: !allowBio,
+                            isPermanentOwner: isFriendOwner
                           })
                         }
-                        className="w-11 h-11 rounded-full bg-neutral-100 dark:bg-neutral-950 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-sm overflow-hidden shrink-0 cursor-pointer hover:scale-105 transition-transform"
+                        className="w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-neutral-100 dark:bg-neutral-950 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-xs sm:text-sm overflow-hidden shrink-0 cursor-pointer hover:scale-105 transition-transform"
                         title="Tap to view full-size DP & Bio"
                       >
                         {visiblePhoto ? (
@@ -510,22 +607,25 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         )}
                       </button>
                       <div className="min-w-0 flex-1">
-                        <h2 className="text-xs font-bold text-[var(--text-main)] truncate">
-                          {friend.displayName}
-                        </h2>
+                        <div className="flex items-center gap-1 min-w-0">
+                          <h2 className="text-[12px] sm:text-xs font-bold text-[var(--text-main)] truncate">
+                            {friend.displayName}
+                          </h2>
+                          {isFriendOwner && <OwnerBadge compact />}
+                        </div>
                         <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
                           @{friend.username}
                         </p>
                         {visibleBio && (
-                          <p className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                          <p className="text-[10px] text-[var(--text-muted)] line-clamp-1 sm:line-clamp-2 break-words mt-0.5 leading-snug">
                             {visibleBio}
                           </p>
                         )}
                         {allowOnline && (
-                          <span className="text-[9px] text-neutral-500 dark:text-neutral-400 flex items-center gap-1 mt-0.5">
-                            <span className={`w-1.5 h-1.5 rounded-full ${onlineNow ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
+                          <span className="text-[9px] text-neutral-500 dark:text-neutral-400 flex items-center gap-1 mt-0.5 font-mono">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${onlineNow ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
                             <span className={onlineNow ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
-                              {onlineNow ? 'Online' : 'Offline'}
+                              {onlineNow ? 'Online' : formatLastSeenStatus(friend.lastSeen)}
                             </span>
                           </span>
                         )}
@@ -538,9 +638,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         type="button"
                         onClick={() => onStartChatWithUser(friend)}
                         title="Send Encrypted Message"
-                        className="min-h-[40px] py-2 px-3.5 rounded-xl gold-button text-xs font-semibold text-[var(--accent-primary)] hover:gold-glow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+                        className="min-h-[32px] sm:min-h-[38px] py-1.5 px-2.5 sm:px-3.5 rounded-xl gold-button text-[11px] sm:text-xs font-semibold text-[var(--accent-primary)] hover:gold-glow-sm flex items-center gap-1 transition-all cursor-pointer"
                       >
-                        <MessageSquare className="w-4 h-4" />
+                        <MessageSquare className="w-3.5 h-3.5" />
                         <span>Chat</span>
                       </button>
                     </div>
@@ -554,10 +654,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
       {/* Subtab 2: Requests */}
       {activeSubTab === 'requests' && (
-        <div className="mt-4 flex-1 space-y-6">
+        <div className="mt-2.5 sm:mt-4 flex-1 space-y-4 sm:space-y-6">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-[11px] text-[var(--text-muted)]">
-              Synced live on Cloudflare via shared cloud directory.
+            <p className="text-[10.5px] sm:text-[11px] text-[var(--text-muted)]">
+              Synced live across all your devices.
             </p>
             <button
               type="button"
@@ -571,7 +671,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                   setIsSearching(false);
                 }
               }}
-              className="min-h-[36px] py-1.5 px-3 rounded-xl gold-button border border-[var(--accent-border)] text-xs font-semibold text-[var(--accent-primary)] flex items-center gap-1.5 hover:gold-glow-sm transition-all cursor-pointer shrink-0"
+              className="min-h-[32px] sm:min-h-[36px] py-1 px-2.5 sm:px-3 rounded-xl gold-button border border-[var(--accent-border)] text-[11px] sm:text-xs font-semibold text-[var(--accent-primary)] flex items-center gap-1.5 hover:gold-glow-sm transition-all cursor-pointer shrink-0"
               title="Refresh friend requests"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isSearching ? 'animate-spin' : ''}`} />
@@ -581,88 +681,99 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
           {/* Incoming */}
           <div>
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-3">
+            <h2 className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2 sm:mb-3">
               Incoming Friend Requests ({incomingRequests.length})
             </h2>
             {incomingRequests.length === 0 ? (
               <p className="text-xs text-[var(--text-muted)]">No pending requests</p>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {incomingRequests.map(req => (
-                  <div
-                    key={req.id}
-                    className="p-3.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 shadow-sm"
-                  >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDpPreviewTarget({
-                            displayName: req.senderName,
-                            username: req.senderUsername,
-                            photoURL: req.senderPhoto || null,
-                            bio: 'Sent you a friend request',
-                            showOnlineStatus: false
-                          })
-                        }
-                        className="w-10 h-10 rounded-full bg-neutral-100 dark:bg-neutral-950 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-xs overflow-hidden shrink-0 cursor-pointer"
-                        title="Tap to view DP"
-                      >
-                        {req.senderPhoto ? (
-                          <img src={req.senderPhoto} alt={req.senderName} className="w-full h-full object-cover" />
-                        ) : (
-                          req.senderName.slice(0, 1).toUpperCase()
-                        )}
-                      </button>
-                      <div className="min-w-0 flex-1">
-                        <h3 className="text-xs font-bold text-[var(--text-main)] truncate">{req.senderName}</h3>
-                        <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
-                          @{req.senderUsername}
-                        </p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-3">
+                {incomingRequests.map(req => {
+                  const senderProfile = allMembers.find(m => m.uid === req.senderId);
+                  const isSenderOwner = isPermanentOwnerAccount(senderProfile);
+                  return (
+                    <div
+                      key={req.id}
+                      className="p-2.5 sm:p-3.5 rounded-xl sm:rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 shadow-sm"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDpPreviewTarget({
+                              displayName: req.senderName,
+                              username: req.senderUsername,
+                              photoURL: req.senderPhoto || null,
+                              bio: 'Sent you a friend request',
+                              showOnlineStatus: false,
+                              isPermanentOwner: isSenderOwner
+                            })
+                          }
+                          className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-neutral-100 dark:bg-neutral-950 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-xs overflow-hidden shrink-0 cursor-pointer"
+                          title="Tap to view DP"
+                        >
+                          {req.senderPhoto ? (
+                            <img src={req.senderPhoto} alt={req.senderName} className="w-full h-full object-cover" />
+                          ) : (
+                            req.senderName.slice(0, 1).toUpperCase()
+                          )}
+                        </button>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <h3 className="text-[12px] sm:text-xs font-bold text-[var(--text-main)] truncate">{req.senderName}</h3>
+                            {isSenderOwner && <OwnerBadge compact />}
+                          </div>
+                          <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
+                            @{req.senderUsername}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={Boolean(busyActionIds[req.id])}
+                          onClick={() => handleAcceptRequest(req)}
+                          className="min-h-[32px] sm:min-h-[38px] py-1 px-2.5 sm:px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] sm:text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>{busyActionIds[req.id] ? 'Accepting...' : 'Accept'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyActionIds[req.id])}
+                          onClick={() => handleRejectRequest(req)}
+                          aria-label="Reject friend request"
+                          className="min-w-[32px] min-h-[32px] sm:min-w-[38px] sm:min-h-[38px] rounded-xl bg-neutral-200 dark:bg-neutral-800 hover:bg-rose-700 disabled:opacity-60 text-neutral-600 dark:text-neutral-300 hover:text-white flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                        </button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleAcceptRequest(req)}
-                        className="min-h-[40px] py-2 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Accept</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRejectRequest(req)}
-                        aria-label="Reject friend request"
-                        className="min-w-[40px] min-h-[40px] rounded-xl bg-neutral-200 dark:bg-neutral-800 hover:bg-rose-700 text-neutral-600 dark:text-neutral-300 hover:text-white flex items-center justify-center cursor-pointer"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
 
           {/* Outgoing */}
           <div>
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-3">
+            <h2 className="text-[11px] sm:text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-2 sm:mb-3">
               Sent Requests Awaiting Response ({outgoingRequests.length})
             </h2>
             {outgoingRequests.length === 0 ? (
               <p className="text-xs text-[var(--text-muted)]">No sent requests</p>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-3">
                 {outgoingRequests.map(req => {
                   const targetMember = allMembers.find(m => m.uid === req.receiverId);
                   const displayName = targetMember?.displayName || `Member ${req.receiverId.slice(0, 8)}`;
+                  const isTargetOwner = isPermanentOwnerAccount(targetMember);
                   return (
                     <div
                       key={req.id}
-                      className="p-3.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex items-center justify-between gap-3"
+                      className="p-2.5 sm:p-3.5 rounded-xl sm:rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex items-center justify-between gap-2 sm:gap-3"
                     >
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
                         <button
                           type="button"
                           onClick={() =>
@@ -671,10 +782,11 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                               username: targetMember?.username || 'member',
                               photoURL: targetMember?.photoURL || null,
                               bio: targetMember?.bio || 'Awaiting friend request acceptance',
-                              showOnlineStatus: false
+                              showOnlineStatus: false,
+                              isPermanentOwner: isTargetOwner
                             })
                           }
-                          className="w-10 h-10 rounded-full bg-neutral-100 dark:bg-neutral-950 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-xs overflow-hidden shrink-0 cursor-pointer"
+                          className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-neutral-100 dark:bg-neutral-950 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-xs overflow-hidden shrink-0 cursor-pointer"
                           title="Tap to view DP"
                         >
                           {targetMember?.photoURL ? (
@@ -684,9 +796,12 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                           )}
                         </button>
                         <div className="min-w-0 flex-1">
-                          <p className="text-xs font-bold text-[var(--text-main)] truncate">
-                            {displayName}
-                          </p>
+                          <div className="flex items-center gap-1 min-w-0">
+                            <p className="text-[12px] sm:text-xs font-bold text-[var(--text-main)] truncate">
+                              {displayName}
+                            </p>
+                            {isTargetOwner && <OwnerBadge compact />}
+                          </div>
                           <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
                             {targetMember?.username ? `@${targetMember.username} · ` : ''}Awaiting acceptance
                           </p>
@@ -695,7 +810,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       <button
                         type="button"
                         onClick={() => handleCancelRequest(req.id)}
-                        className="min-h-[40px] text-xs text-[var(--text-muted)] hover:text-rose-400 py-2 px-3.5 rounded-xl border border-neutral-300 dark:border-neutral-700 shrink-0 cursor-pointer"
+                        className="min-h-[32px] sm:min-h-[38px] text-[11px] sm:text-xs text-[var(--text-muted)] hover:text-rose-400 py-1.5 px-2.5 sm:px-3 rounded-xl border border-neutral-300 dark:border-neutral-700 shrink-0 cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -710,23 +825,23 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
       {/* Subtab 3: All Website Users Directory (Find Members) */}
       {activeSubTab === 'directory' && (
-        <div className="mt-4 flex-1 space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <form onSubmit={handleSearchUsers} className="flex gap-2 w-full md:max-w-md min-w-0">
+        <div className="mt-2.5 sm:mt-4 flex-1 space-y-3 sm:space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 sm:gap-3">
+            <form onSubmit={handleSearchUsers} className="flex gap-1.5 sm:gap-2 w-full md:max-w-md min-w-0">
               <div className="relative flex-1 min-w-0">
-                <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 pointer-events-none" />
+                <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 pointer-events-none" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
                   placeholder="Filter by name, @username, or bio..."
-                  className="w-full min-h-[42px] pl-9 pr-4 py-2 text-base sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] placeholder-neutral-500 focus:outline-none"
+                  className="w-full min-h-[34px] sm:min-h-[40px] pl-9 pr-3 py-1.5 sm:py-2 text-[12.5px] sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] placeholder-neutral-500 focus:outline-none"
                 />
               </div>
               <button
                 type="submit"
                 disabled={isSearching}
-                className="min-h-[42px] py-2 px-3.5 rounded-xl gold-button border border-[var(--accent-border)] text-xs font-semibold text-[var(--accent-primary)] flex items-center gap-1.5 hover:gold-glow-sm transition-all cursor-pointer shrink-0"
+                className="min-h-[34px] sm:min-h-[40px] py-1.5 px-2.5 sm:px-3.5 rounded-xl gold-button border border-[var(--accent-border)] text-[11px] sm:text-xs font-semibold text-[var(--accent-primary)] flex items-center gap-1.5 hover:gold-glow-sm transition-all cursor-pointer shrink-0"
                 title="Refresh all website members"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isSearching ? 'animate-spin' : ''}`} />
@@ -765,7 +880,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 sm:gap-3">
               {searchResults.map(member => {
                 const isAlreadyFriend = friends.some(f => f.uid === member.uid);
                 const isPending = outgoingRequests.some(r => r.receiverId === member.uid);
@@ -801,13 +916,18 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                 const memberOnline = allowOnline ? isUserCurrentlyOnline(member) : false;
                 const visiblePhoto = allowPhoto ? member.photoURL : undefined;
                 const visibleBio = allowBio ? member.bio || 'Available on ERROREX' : null;
+                const isMemberOwner = isPermanentOwnerAccount(member);
 
                 return (
                   <div
                     key={member.uid}
-                    className="p-3.5 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-between gap-2.5 transition-all shadow-sm min-w-0"
+                    className={`p-2.5 sm:p-3.5 rounded-xl sm:rounded-2xl border hover:border-[var(--accent-primary)] flex items-center justify-between gap-2 transition-all shadow-sm min-w-0 ${
+                      isMemberOwner
+                        ? 'bg-[var(--accent-surface)]/45 border-[var(--accent-primary)]/70'
+                        : 'bg-[var(--bg-card)] border-[var(--accent-border)]'
+                    }`}
                   >
-                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                       <button
                         type="button"
                         onClick={() =>
@@ -817,12 +937,14 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                             photoURL: visiblePhoto || null,
                             bio: visibleBio,
                             isOnline: memberOnline,
+                            lastSeen: member.lastSeen || null,
                             showOnlineStatus: allowOnline,
                             photoHiddenByPrivacy: !allowPhoto,
-                            bioHiddenByPrivacy: !allowBio
+                            bioHiddenByPrivacy: !allowBio,
+                            isPermanentOwner: isMemberOwner
                           })
                         }
-                        className="relative w-11 h-11 rounded-full bg-neutral-100 dark:bg-neutral-950 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-sm overflow-hidden shrink-0 cursor-pointer hover:scale-105 transition-transform"
+                        className="relative w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-neutral-100 dark:bg-neutral-950 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-xs sm:text-sm overflow-hidden shrink-0 cursor-pointer hover:scale-105 transition-transform"
                         title="Tap to view full-size DP & Bio"
                       >
                         {visiblePhoto ? (
@@ -832,7 +954,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         )}
                         {allowOnline && (
                           <span
-                            title={memberOnline ? 'Online' : 'Offline'}
+                            title={memberOnline ? 'Online' : formatLastSeenStatus(member.lastSeen)}
                             className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-[var(--bg-card)] ${
                               memberOnline ? 'bg-emerald-500' : 'bg-neutral-500'
                             }`}
@@ -840,20 +962,31 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         )}
                       </button>
                       <div className="min-w-0 flex-1">
-                        <h3 className="text-xs font-bold text-[var(--text-main)] truncate">
-                          {member.displayName}
-                        </h3>
+                        <div className="flex items-center gap-1 min-w-0">
+                          <h3 className="text-[12px] sm:text-xs font-bold text-[var(--text-main)] truncate">
+                            {member.displayName}
+                          </h3>
+                          {isMemberOwner && <OwnerBadge compact />}
+                        </div>
                         <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
                           @{member.username}
                         </p>
                         {visibleBio ? (
-                          <p className="text-[10px] text-[var(--text-muted)] truncate mt-0.5">
+                          <p className="text-[10px] text-[var(--text-muted)] line-clamp-1 sm:line-clamp-2 break-words mt-0.5 leading-snug">
                             {visibleBio}
                           </p>
                         ) : (
                           <p className="text-[10px] text-neutral-500 italic truncate mt-0.5">
                             Bio hidden by privacy
                           </p>
+                        )}
+                        {allowOnline && (
+                          <span className="text-[9px] text-neutral-500 dark:text-neutral-400 flex items-center gap-1 mt-0.5 font-mono">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${memberOnline ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
+                            <span className={memberOnline ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
+                              {memberOnline ? 'Online' : formatLastSeenStatus(member.lastSeen)}
+                            </span>
+                          </span>
                         )}
                       </div>
                     </div>
@@ -864,19 +997,20 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                           type="button"
                           onClick={() => onStartChatWithUser(member)}
                           title="Send Encrypted Message"
-                          className="min-h-[40px] py-2 px-3.5 rounded-xl gold-button border border-[var(--accent-border)] text-xs font-semibold text-[var(--accent-primary)] hover:gold-glow-sm flex items-center gap-1.5 transition-all cursor-pointer"
+                          className="min-h-[32px] sm:min-h-[38px] py-1 px-2.5 sm:px-3.5 rounded-xl gold-button border border-[var(--accent-border)] text-[11px] sm:text-xs font-semibold text-[var(--accent-primary)] hover:gold-glow-sm flex items-center gap-1 transition-all cursor-pointer"
                         >
-                          <MessageSquare className="w-4 h-4" />
+                          <MessageSquare className="w-3.5 h-3.5" />
                           <span>Chat</span>
                         </button>
                       ) : incomingReq ? (
                         <button
                           type="button"
+                          disabled={Boolean(busyActionIds[incomingReq.id])}
                           onClick={() => handleAcceptRequest(incomingReq)}
-                          className="min-h-[40px] py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                          className="min-h-[32px] sm:min-h-[38px] py-1 px-2.5 sm:px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] sm:text-xs font-semibold flex items-center gap-1 cursor-pointer"
                         >
                           <Check className="w-3.5 h-3.5" />
-                          <span>Accept</span>
+                          <span>{busyActionIds[incomingReq.id] ? 'Accepting...' : 'Accept'}</span>
                         </button>
                       ) : isPending ? (
                         <button
@@ -887,19 +1021,20 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                             )
                           }
                           title="Waiting for friend request acceptance"
-                          className="min-h-[40px] inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-muted)] bg-neutral-200/80 dark:bg-neutral-800/80 px-3 rounded-xl cursor-pointer"
+                          className="min-h-[32px] sm:min-h-[38px] inline-flex items-center gap-1 text-[10.5px] sm:text-[11px] font-medium text-[var(--text-muted)] bg-neutral-200/80 dark:bg-neutral-800/80 px-2.5 sm:px-3 rounded-xl cursor-pointer"
                         >
-                          <Clock className="w-3.5 h-3.5 shrink-0" />
+                          <Clock className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
                           <span>Pending</span>
                         </button>
                       ) : (
                         <button
                           type="button"
+                          disabled={Boolean(busyActionIds[member.uid])}
                           onClick={() => handleSendFriendRequest(member)}
-                          className="min-h-[40px] py-2 px-3 rounded-xl gold-button border border-[var(--accent-border)] text-xs font-semibold text-[var(--accent-primary)] flex items-center gap-1.5 hover:gold-glow-sm cursor-pointer"
+                          className="min-h-[32px] sm:min-h-[38px] py-1 px-2.5 sm:px-3 rounded-xl gold-button border border-[var(--accent-border)] text-[11px] sm:text-xs font-semibold text-[var(--accent-primary)] flex items-center gap-1 hover:gold-glow-sm disabled:opacity-60 cursor-pointer"
                         >
                           <UserPlus className="w-3.5 h-3.5" />
-                          <span>Add Friend</span>
+                          <span>{busyActionIds[member.uid] ? 'Sending...' : 'Add Friend'}</span>
                         </button>
                       )}
                     </div>

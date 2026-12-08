@@ -406,23 +406,23 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] overflow-hidden transition-colors">
       {/* Clean Top Header */}
-      <div className="py-2.5 sm:py-3 px-3.5 sm:px-5 bg-[var(--bg-sidebar)] border-b border-[var(--accent-border)] flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0">
+      <div className="py-2 sm:py-3 px-2.5 sm:px-5 bg-[var(--bg-sidebar)] border-b border-[var(--accent-border)] flex items-center justify-between gap-2 sm:gap-3 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0">
             <Sparkles className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-sm sm:text-base font-bold gold-gradient-text truncate">ERROREX AI</h1>
-            <div className="flex items-center gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] text-[var(--text-muted)] whitespace-nowrap">
-              <span className="truncate">All Languages & Friendly Companion</span>
+            <h1 className="text-[13px] sm:text-base font-bold gold-gradient-text truncate">ERROREX AI</h1>
+            <div className="flex items-center gap-1.5 sm:gap-2 text-[9.5px] sm:text-[11px] text-[var(--text-muted)] whitespace-nowrap">
+              <span className="truncate">All Languages &amp; Friendly Companion</span>
               <span aria-hidden="true">·</span>
               <span
                 className={`inline-flex items-center gap-1 font-medium shrink-0 ${
                   isOnline ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
                 }`}
               >
-                {isOnline ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
-                <span>{isOnline ? 'Online' : 'Offline Mode'}</span>
+                {isOnline ? <Wifi className="w-2.5 h-2.5 sm:w-3 sm:h-3" /> : <WifiOff className="w-2.5 h-2.5 sm:w-3 sm:h-3" />}
+                <span>{isOnline ? 'Online' : 'Offline'}</span>
               </span>
             </div>
           </div>
@@ -431,18 +431,18 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
         <button
           type="button"
           onClick={handleClearChat}
-          className="min-h-[40px] py-2 px-3 sm:px-3.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:border-rose-500 text-xs font-medium text-[var(--text-muted)] hover:text-rose-500 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="min-h-[34px] sm:min-h-[40px] py-1.5 px-2.5 sm:px-3.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:border-rose-500 text-[11px] sm:text-xs font-medium text-[var(--text-muted)] hover:text-rose-500 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           title="Clear Chat History"
         >
-          <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          <Trash2 className="w-3.5 h-3.5" />
           <span className="hidden sm:inline">New Chat</span>
         </button>
       </div>
 
       {/* Messages Scroll Area */}
-      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3 sm:p-4 md:p-6 space-y-3.5 sm:space-y-5 chat-scroll-area">
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-4 md:p-6 space-y-3 sm:space-y-5 chat-scroll-area">
         {/* Clean Starter Prompts Card: Horizontal swipe carousel on mobile, grid on tablet/desktop */}
-        <div className="max-w-3xl xl:max-w-4xl mx-auto p-3 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2.5 sm:space-y-3">
+        <div className="max-w-3xl xl:max-w-4xl mx-auto p-2.5 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2 sm:space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[var(--accent-primary)]">
               <CrownLogo size="sm" showWordmark={false} />
@@ -460,7 +460,7 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
                 type="button"
                 dir="auto"
                 onClick={() => handleSendMessage(prompt)}
-                className="w-[232px] sm:w-auto shrink-0 py-2.5 px-3 rounded-xl text-xs bg-[var(--bg-sidebar)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[var(--text-main)] transition-colors text-left cursor-pointer leading-relaxed"
+                className="w-[196px] sm:w-auto shrink-0 py-2 px-2.5 sm:py-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs bg-[var(--bg-sidebar)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[var(--text-main)] transition-colors text-left cursor-pointer leading-snug sm:leading-relaxed"
               >
                 {prompt}
               </button>
@@ -469,7 +469,7 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
         </div>
 
         {/* Conversation Thread */}
-        <div className="max-w-3xl xl:max-w-4xl mx-auto space-y-4 sm:space-y-5">
+        <div className="max-w-3xl xl:max-w-4xl mx-auto space-y-3 sm:space-y-5">
           {messages.map((msg, idx) => {
             const isUser = msg.sender === 'user';
             const isLastAi = !isUser && idx === messages.length - 1;
@@ -480,18 +480,18 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
                 key={msg.id}
                 className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
               >
-                <div className={`flex items-start gap-2 sm:gap-3 ${isUser ? 'max-w-[90%] sm:max-w-xl' : 'w-full min-w-0'}`}>
+                <div className={`flex items-start gap-1.5 sm:gap-3 ${isUser ? 'max-w-[90%] sm:max-w-xl' : 'w-full min-w-0'}`}>
                   {!isUser && (
-                    <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
-                      <Bot className="w-4 h-4" />
+                    <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
+                      <Bot className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                     </div>
                   )}
 
                   <div
                     className={`rounded-2xl transition-colors min-w-0 overflow-hidden ${
                       isUser
-                        ? 'px-3.5 sm:px-4 py-2.5 sm:py-3 bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[var(--text-main)]'
-                        : 'flex-1 px-3.5 sm:px-4 py-3 sm:py-3.5 bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-main)]'
+                        ? 'px-3 sm:px-4 py-2 sm:py-3 bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[var(--text-main)]'
+                        : 'flex-1 px-3 sm:px-4 py-2.5 sm:py-3.5 bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-main)]'
                     }`}
                   >
                     {/* Header line */}
@@ -571,8 +571,8 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
                   </div>
 
                   {isUser && (
-                    <div className="w-8 h-8 rounded-xl bg-neutral-200 dark:bg-neutral-800 border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
-                      <User className="w-4 h-4" />
+                    <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-neutral-200 dark:bg-neutral-800 border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
+                      <User className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                     </div>
                   )}
                 </div>
@@ -595,7 +595,7 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
       {/* Suggested Quick-Reply Chips above Chat Input */}
       <div
         aria-label="Suggested quick replies"
-        className="px-3 sm:px-4 pt-2 pb-1.5 bg-[var(--bg-sidebar)] border-t border-[var(--accent-border)] flex items-center gap-2 overflow-x-auto scrollbar-none shrink-0"
+        className="px-2.5 sm:px-4 pt-1.5 pb-1.5 bg-[var(--bg-sidebar)] border-t border-[var(--accent-border)] flex items-center gap-1.5 sm:gap-2 overflow-x-auto scrollbar-none shrink-0"
       >
         {SUGGESTED_QUICK_REPLIES.map(item => {
           const Icon = item.icon;
@@ -605,9 +605,9 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
               type="button"
               disabled={isLoading}
               onClick={() => handleSendMessage(item.prompt)}
-              className="min-h-[38px] inline-flex items-center gap-1.5 py-1.5 px-3 rounded-xl text-xs font-medium bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-surface)] text-[var(--text-main)] hover:text-[var(--accent-primary)] whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50"
+              className="min-h-[32px] sm:min-h-[38px] inline-flex items-center gap-1 sm:gap-1.5 py-1 sm:py-1.5 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-medium bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-surface)] text-[var(--text-main)] hover:text-[var(--accent-primary)] whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-50"
             >
-              <Icon className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+              <Icon className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[var(--accent-primary)] shrink-0" />
               <span>{item.label}</span>
             </button>
           );
@@ -620,15 +620,15 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
           e.preventDefault();
           handleSendMessage();
         }}
-        className="px-2.5 sm:px-4 pb-[max(0.65rem,env(safe-area-inset-bottom))] sm:pb-4 pt-1.5 bg-[var(--bg-sidebar)] flex items-end gap-1.5 sm:gap-2 shrink-0"
+        className="px-2.5 sm:px-4 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-4 pt-1.5 bg-[var(--bg-sidebar)] flex items-end gap-1.5 sm:gap-2 shrink-0"
       >
         <button
           type="button"
           onClick={() => setShowEmojiPicker(!showEmojiPicker)}
-          className="min-w-[40px] min-h-[40px] p-2 sm:p-2.5 rounded-xl text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-card)] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          className="min-w-[36px] min-h-[36px] sm:min-w-[40px] sm:min-h-[40px] p-1.5 sm:p-2.5 rounded-xl text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-card)] flex items-center justify-center transition-colors cursor-pointer shrink-0"
           title="Emojis"
         >
-          <Smile className="w-5 h-5" />
+          <Smile className="w-4 h-4 sm:w-5 sm:h-5" />
         </button>
 
         <textarea
@@ -643,8 +643,8 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
               handleSendMessage();
             }
           }}
-          placeholder="Kuch bhi poochein — Urdu (اردو), Arabic, Hindi, poetry (2/4/6 lines), translation..."
-          className="flex-1 min-w-0 min-h-[40px] px-3 sm:px-4 py-2 sm:py-2.5 text-base sm:text-sm rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] placeholder-neutral-500 focus:outline-none transition-colors resize-none max-h-32 overflow-y-auto leading-relaxed"
+          placeholder="Message ERROREX AI..."
+          className="flex-1 min-w-0 min-h-[36px] sm:min-h-[40px] px-3 sm:px-4 py-1.5 sm:py-2.5 text-[13px] sm:text-sm rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] placeholder-neutral-500 focus:outline-none transition-colors resize-none max-h-32 overflow-y-auto leading-relaxed"
           disabled={isLoading}
         />
 
@@ -652,7 +652,7 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
           <button
             type="button"
             onClick={handleStopGenerating}
-            className="min-w-[40px] min-h-[40px] py-2.5 px-3.5 sm:px-4 rounded-xl border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 font-semibold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-w-[36px] min-h-[36px] sm:min-w-[40px] sm:min-h-[40px] py-2 px-3 sm:px-4 rounded-xl border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 font-semibold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0 cursor-pointer"
             title="Stop generating"
           >
             <Square className="w-3.5 h-3.5 fill-current" />
@@ -662,7 +662,7 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
           <button
             type="submit"
             disabled={!input.trim()}
-            className="min-w-[40px] min-h-[40px] py-2.5 px-3.5 sm:px-4 rounded-xl gold-button-accent text-black font-bold flex items-center justify-center gap-1.5 transition-all disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-w-[36px] min-h-[36px] sm:min-w-[40px] sm:min-h-[40px] py-2 px-3 sm:px-4 rounded-xl gold-button-accent text-black font-bold flex items-center justify-center gap-1.5 transition-all disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             title="Send to ERROREX AI"
           >
             <Send className="w-4 h-4" />

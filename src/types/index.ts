@@ -25,6 +25,7 @@ export interface ContactItem {
   bio?: string;
   photoURL?: string;
   isOnline?: boolean;
+  lastSeen?: string;
   createdAt: string;
 }
 
@@ -39,6 +40,8 @@ export interface UserProfile {
   uid: string;
   username: string;
   displayName: string;
+  email?: string;
+  isPermanentOwner?: boolean;
   photoURL?: string;
   bio?: string;
   privacySettings?: PrivacySettings;
@@ -89,6 +92,7 @@ export interface Conversation {
       photoURL?: string;
       bio?: string;
       privacy?: PrivacySettings;
+      isPermanentOwner?: boolean;
     }
   >;
   isGroup: boolean;

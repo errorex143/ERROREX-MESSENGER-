@@ -11,6 +11,8 @@ import {
 } from '../../lib/firebase';
 import { Conversation, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
+import { isPermanentOwnerAccount } from '../../lib/privacyUtils';
+import { OwnerBadge } from '../common/OwnerBadge';
 import { Layers, Plus, Users, MessageSquare, X, Check } from 'lucide-react';
 
 interface GroupsViewProps {
@@ -262,8 +264,17 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                 </p>
               ) : (
                 <div className="max-h-44 overflow-y-auto space-y-1.5 p-1">
-                  {friends.map(f => {
+                  {[...friends]
+                    .sort((a, b) => {
+                      const aOwner = isPermanentOwnerAccount(a);
+                      const bOwner = isPermanentOwnerAccount(b);
+                      if (aOwner && !bOwner) return -1;
+                      if (!aOwner && bOwner) return 1;
+                      return 0;
+                    })
+                    .map(f => {
                     const isSelected = selectedFriendIds.includes(f.uid);
+                    const isOwnerFriend = isPermanentOwnerAccount(f);
                     return (
                       <div
                         key={f.uid}
@@ -279,7 +290,10 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                             {f.displayName.slice(0, 1)}
                           </div>
                           <div className="min-w-0">
-                            <p className="text-xs font-medium text-[var(--text-main)] truncate">{f.displayName}</p>
+                            <div className="flex items-center gap-1 min-w-0">
+                              <p className="text-xs font-medium text-[var(--text-main)] truncate">{f.displayName}</p>
+                              {isOwnerFriend && <OwnerBadge compact />}
+                            </div>
                             <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">@{f.username}</p>
                           </div>
                         </div>

@@ -1,6 +1,6 @@
 import { supabase, isSupabaseConfigured, getSupabaseCredentials } from './supabase';
 import { ChatMessage, Conversation, FriendRequest, Friendship, PrivacySettings, UserProfile, UserStatus } from '../types';
-import { normalizePrivacySettings } from './privacyUtils';
+import { isPermanentProtectedEmail, normalizePrivacySettings } from './privacyUtils';
 
 function safeParseJson<T>(val: any, fallback: T): T {
   if (val === null || val === undefined) return fallback;
@@ -65,6 +65,10 @@ export function getDeterministicDirectConversationId(uidA: string, uidB: string)
   return `${p1}-${p2}-${p3}-${p4}-${p5}`;
 }
 
+export function getSelfConversationId(uid: string): string {
+  return getDeterministicDirectConversationId(uid || 'user', `${uid || 'user'}::self_you`);
+}
+
 export function isLegacyTestAccount(uid?: string, username?: string, displayName?: string): boolean {
   const u = (uid || '').toLowerCase();
   const un = (username || '').toLowerCase();
@@ -122,6 +126,44 @@ export function isUserCurrentlyOnline(
   return Boolean(profile.isOnline);
 }
 
+export function formatLastSeenStatus(
+  lastSeen?: string | null,
+  compact = false
+): string {
+  if (!lastSeen) return 'Offline';
+  const date = new Date(lastSeen);
+  if (Number.isNaN(date.getTime())) return 'Offline';
+
+  const timeStr = date.toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true
+  });
+
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfTarget = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfTarget) / (24 * 60 * 60 * 1000));
+
+  if (diffDays === 0) {
+    return compact ? `Offline · ${timeStr}` : `Offline · Last seen today at ${timeStr}`;
+  }
+  if (diffDays === 1) {
+    return compact ? `Offline · Yesterday ${timeStr}` : `Offline · Last seen yesterday at ${timeStr}`;
+  }
+
+  const sameYear = date.getFullYear() === now.getFullYear();
+  const dateStr = date.toLocaleDateString([], {
+    day: 'numeric',
+    month: 'short',
+    ...(sameYear ? {} : { year: 'numeric' })
+  });
+
+  return compact
+    ? `Offline · ${dateStr}, ${timeStr}`
+    : `Offline · Last seen ${dateStr} at ${timeStr}`;
+}
+
 export function sendOfflineBeacon(uid: string): void {
   if (!isSupabaseConfigured || !uid) return;
   const { url: supabaseUrl, anonKey: supabaseAnonKey } = getSupabaseCredentials();
@@ -154,15 +196,22 @@ export function sendOfflineBeacon(uid: string): void {
 // --- Mappers ---
 export function mapRowToUserProfile(row: any): UserProfile & { email?: string } {
   const effectiveUid = row.uid || row.id;
-  const rawPrivacy = safeParseJson<Partial<PrivacySettings> | null>(
+  const rawPrivacy = safeParseJson<Record<string, any> | null>(
     row.privacy_settings ?? row.privacySettings,
     null
+  );
+  const isOwner = Boolean(
+    row.is_permanent_owner ||
+      row.isPermanentOwner ||
+      isPermanentProtectedEmail(row.email) ||
+      rawPrivacy?.isPermanentOwner === true
   );
   return {
     uid: effectiveUid,
     username: row.username || `user_${String(effectiveUid).slice(0, 6)}`,
     displayName: row.display_name || row.displayName || row.username || 'ERROREX Member',
     email: row.email || '',
+    isPermanentOwner: isOwner,
     photoURL: row.photo_url ?? row.photoURL ?? '',
     bio: row.bio !== undefined && row.bio !== null ? row.bio : 'Available on ERROREX',
     privacySettings: rawPrivacy ? normalizePrivacySettings(rawPrivacy) : undefined,
@@ -244,8 +293,12 @@ export async function upsertSupabaseUserProfile(
     updated_at: new Date().toISOString()
   };
 
-  if (profile.privacySettings && supportsPrivacySettingsColumn) {
-    payload.privacy_settings = normalizePrivacySettings(profile.privacySettings);
+  if ((profile.privacySettings || isPermanentProtectedEmail(profile.email) || profile.isPermanentOwner) && supportsPrivacySettingsColumn) {
+    const normalized = normalizePrivacySettings(profile.privacySettings);
+    payload.privacy_settings =
+      isPermanentProtectedEmail(profile.email) || profile.isPermanentOwner
+        ? { ...normalized, isPermanentOwner: true }
+        : normalized;
   }
 
   if (isValidUUID(profile.uid)) {
@@ -660,9 +713,69 @@ export async function upsertSupabaseFriendRequest(req: FriendRequest): Promise<b
     };
     if (isValidUUID(req.id)) payload.id = req.id;
 
+    // If updating an existing request row with valid UUID, try direct update first so status transitions always persist
+    if (isValidUUID(req.id) && req.status && req.status !== 'pending') {
+      const { data: updatedRows, error: updErr } = await supabase
+        .from('friend_requests')
+        .update({ status: req.status })
+        .eq('id', req.id)
+        .select('id');
+      if (!updErr && Array.isArray(updatedRows) && updatedRows.length > 0) {
+        return true;
+      }
+    }
+
     const { error } = await supabase.from('friend_requests').upsert(payload, { onConflict: 'id' });
+    if (!error) return true;
+
+    // Handle UNIQUE(sender_id, receiver_id) or stale row collision cleanly
+    if (error.code === '23505') {
+      const { data: existing } = await supabase
+        .from('friend_requests')
+        .select('id')
+        .eq('sender_id', req.senderId)
+        .eq('receiver_id', req.receiverId)
+        .limit(1)
+        .maybeSingle();
+
+      if (existing?.id) {
+        const { error: patchErr } = await supabase
+          .from('friend_requests')
+          .update({
+            sender_name: payload.sender_name,
+            sender_username: payload.sender_username,
+            sender_photo: payload.sender_photo,
+            status: payload.status,
+            created_at: payload.created_at
+          })
+          .eq('id', existing.id);
+        if (!patchErr) return true;
+      }
+    }
+
+    console.warn('[Supabase] friend_requests sync notice:', error.message);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolvePairSupabaseFriendRequests(
+  uidA: string,
+  uidB: string,
+  status: 'accepted' | 'rejected' = 'accepted'
+): Promise<boolean> {
+  if (!isSupabaseConfigured || !supabase || !uidA || !uidB) return false;
+  try {
+    const { error } = await supabase
+      .from('friend_requests')
+      .update({ status })
+      .or(
+        `and(sender_id.eq.${uidA},receiver_id.eq.${uidB}),and(sender_id.eq.${uidB},receiver_id.eq.${uidA})`
+      )
+      .eq('status', 'pending');
     if (error) {
-      console.warn('[Supabase] friend_requests sync notice:', error.message);
+      console.warn('[Supabase] resolvePairSupabaseFriendRequests notice:', error.message);
       return false;
     }
     return true;
@@ -1051,6 +1164,17 @@ export async function deleteSupabaseUserAccount(uid: string): Promise<boolean> {
   if (!isSupabaseConfigured || !supabase || !uid) return false;
 
   try {
+    // Safety guard: never delete the permanent ERROREX account (onicfranchise1434@gmail.com)
+    const { data: profileRow } = await supabase
+      .from('user_profiles')
+      .select('email')
+      .eq('uid', uid)
+      .limit(1)
+      .maybeSingle();
+    if (profileRow?.email && profileRow.email.trim().toLowerCase() === 'onicfranchise1434@gmail.com') {
+      console.warn('[Supabase] Blocked deletion attempt for permanent ERROREX account.');
+      return false;
+    }
     // 1. Delete statuses
     try {
       await supabase.from('statuses').delete().eq('user_id', uid);

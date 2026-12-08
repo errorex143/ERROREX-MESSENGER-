@@ -27,6 +27,7 @@ import {
   sendOfflineBeacon
 } from '../lib/supabaseSync';
 import { chatStore } from '../lib/chatStore';
+import { isPermanentProtectedEmail } from '../lib/privacyUtils';
 import { UserProfile } from '../types';
 
 interface AuthContextType {
@@ -62,16 +63,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const path = `userProfiles/${currentUser.uid}`;
     try {
       await initSupabaseRuntime();
+      if (isPermanentProtectedEmail(currentUser.email)) {
+        try {
+          localStorage.setItem('errorex_permanent_owner_uid', currentUser.uid);
+        } catch {
+          // quiet
+        }
+      }
       const snap = await getDoc(doc(db, 'userProfiles', currentUser.uid));
       let activeProfile: UserProfile;
 
       if (snap.exists()) {
         const data = snap.data() as UserProfile & { email?: string };
         const effectivePrivacy = data.privacySettings || chatStore.getPrivacySettings();
+        const isPermanentRoot = isPermanentProtectedEmail(currentUser.email || data.email);
         activeProfile = {
           ...data,
           uid: currentUser.uid,
-          displayName: data.displayName || currentUser.displayName || currentUser.email?.split('@')[0] || 'Member',
+          email: currentUser.email || data.email || '',
+          isPermanentOwner: Boolean(data.isPermanentOwner || isPermanentRoot),
+          displayName:
+            data.displayName ||
+            currentUser.displayName ||
+            (isPermanentRoot ? 'ERROREX' : currentUser.email?.split('@')[0]) ||
+            'Member',
           photoURL: data.photoURL || currentUser.photoURL || '',
           privacySettings: effectivePrivacy,
           isOnline: true,
@@ -79,6 +94,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
         setUserProfile(activeProfile);
         chatStore.saveUserProfile(activeProfile);
+        chatStore.ensureSelfConversation(activeProfile);
         if (data.privacySettings) {
           localStorage.setItem('errorex_privacy_v5', JSON.stringify(data.privacySettings));
         }
@@ -86,22 +102,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           displayName: activeProfile.displayName,
           photoURL: activeProfile.photoURL,
           privacySettings: effectivePrivacy,
+          isPermanentOwner: activeProfile.isPermanentOwner,
           isOnline: true,
           lastSeen: activeProfile.lastSeen,
           email: currentUser.email || data.email || ''
         });
         await syncUserToDirectory({ ...activeProfile, email: currentUser.email || data.email || '' });
       } else {
-        const baseName =
-          (currentUser.displayName || currentUser.email?.split('@')[0] || `user_${currentUser.uid.slice(0, 5)}`)
-            .toLowerCase()
-            .replace(/[^a-z0-9_]/g, '_')
-            .slice(0, 20) || `user_${currentUser.uid.slice(0, 5)}`;
+        const isPermanentRoot = isPermanentProtectedEmail(currentUser.email);
+        const baseName = isPermanentRoot
+          ? 'errorex'
+          : (currentUser.displayName || currentUser.email?.split('@')[0] || `user_${currentUser.uid.slice(0, 5)}`)
+              .toLowerCase()
+              .replace(/[^a-z0-9_]/g, '_')
+              .slice(0, 20) || `user_${currentUser.uid.slice(0, 5)}`;
 
         activeProfile = {
           uid: currentUser.uid,
           username: baseName,
-          displayName: currentUser.displayName || baseName,
+          displayName: currentUser.displayName || (isPermanentRoot ? 'ERROREX' : baseName),
+          email: currentUser.email || '',
+          isPermanentOwner: isPermanentRoot,
           photoURL: currentUser.photoURL || '',
           bio: 'Available on ERROREX',
           privacySettings: chatStore.getPrivacySettings(),
@@ -115,6 +136,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
         setUserProfile(activeProfile);
         chatStore.saveUserProfile(activeProfile);
+        chatStore.ensureSelfConversation(activeProfile);
         await syncUserToDirectory({ ...activeProfile, email: currentUser.email || '' });
       }
 
@@ -125,6 +147,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         hydrateStandaloneFromSupabase(currentUser.uid),
         chatStore.hydrateFromSupabase(currentUser.uid)
       ]);
+      chatStore.ensureSelfConversation(activeProfile);
       // Push any pending local chats/messages created while offline
       await chatStore.syncPendingToSupabase(currentUser.uid);
     } catch (err) {
@@ -390,6 +413,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           hydrateStandaloneFromSupabase(user.uid).catch(() => {});
           chatStore.hydrateFromSupabase(user.uid).catch(() => {});
         }
+      } else if (document.visibilityState === 'hidden') {
+        markPresence(false);
+        sendOfflineBeacon(user.uid);
       }
     };
 
@@ -585,16 +611,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!user) return;
     const path = `userProfiles/${user.uid}`;
     try {
+      const isPermanentRoot = Boolean(
+        userProfile?.isPermanentOwner || isPermanentProtectedEmail(user.email)
+      );
       const mergedProfile = {
         ...(userProfile || {}),
         ...updates,
         uid: user.uid,
         email: user.email || '',
+        isPermanentOwner: isPermanentRoot,
         privacySettings: updates.privacySettings || userProfile?.privacySettings || chatStore.getPrivacySettings(),
         updatedAt: new Date().toISOString()
       };
       await updateDoc(doc(db, 'userProfiles', user.uid), mergedProfile);
-      setUserProfile(prev => (prev ? { ...prev, ...updates } : (mergedProfile as UserProfile)));
+      setUserProfile(prev =>
+        prev
+          ? { ...prev, ...updates, isPermanentOwner: isPermanentRoot }
+          : (mergedProfile as UserProfile)
+      );
       chatStore.saveUserProfile(mergedProfile);
       await standaloneAuth.updateProfile(user, {
         displayName: updates.displayName,
@@ -618,6 +652,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const permanentlyDeleteAccount = async (email: string, password: string) => {
     if (!user) throw new Error('No active account session found.');
+    if (isPermanentProtectedEmail(email) || isPermanentProtectedEmail(user.email)) {
+      throw new Error('This permanent ERROREX account (onicfranchise1434@gmail.com) is protected and cannot be deleted.');
+    }
     const uid = user.uid;
     await standaloneAuth.permanentlyDeleteAccount(user, email, password);
     chatStore.clearUserData(uid);

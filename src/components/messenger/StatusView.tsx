@@ -11,8 +11,16 @@ import {
   handleFirestoreError,
   OperationType
 } from '../../lib/firebase';
-import { UserStatus, UserProfile } from '../../types';
+import { UserStatus, UserProfile, Friendship } from '../../types';
 import { GroupsView } from './GroupsView';
+import { OwnerBadge } from '../common/OwnerBadge';
+import { chatStore } from '../../lib/chatStore';
+import { getCollectionData } from '../../lib/standaloneApi';
+import {
+  canViewUserStatus,
+  canViewProfilePhoto,
+  isPermanentOwnerAccount
+} from '../../lib/privacyUtils';
 import {
   Plus,
   Trash2,
@@ -51,7 +59,20 @@ export const StatusView: React.FC<StatusViewProps> = ({
   const [caption, setCaption] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const [directoryProfiles, setDirectoryProfiles] = useState<UserProfile[]>(() =>
+    getCollectionData<UserProfile>('userProfiles')
+  );
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const unsubProfiles = onSnapshot(collection(db, 'userProfiles'), snap => {
+      const list: UserProfile[] = [];
+      snap.forEach((d: any) => list.push(d.data() as UserProfile));
+      setDirectoryProfiles(list);
+    });
+    return () => unsubProfiles();
+  }, []);
 
   // Load active 24-hour statuses
   useEffect(() => {
@@ -138,19 +159,43 @@ export const StatusView: React.FC<StatusViewProps> = ({
     }
   };
 
+  const savedContacts = chatStore.getContacts();
+  const friendships = getCollectionData<Friendship>('friendships');
+
+  const getOwnerProfile = (uid: string): UserProfile | undefined =>
+    directoryProfiles.find(p => p.uid === uid) || friends.find(f => f.uid === uid);
+
   const myStatuses = statuses.filter(s => s.userId === currentUserId);
-  const friendsStatuses = statuses.filter(s => s.userId !== currentUserId);
+  const friendsStatuses = statuses
+    .filter(s => {
+      if (s.userId === currentUserId) return false;
+      return canViewUserStatus(
+        currentUserId,
+        s.userId,
+        getOwnerProfile(s.userId),
+        savedContacts,
+        friendships
+      );
+    })
+    .sort((a, b) => {
+      const aOwner = isPermanentOwnerAccount(getOwnerProfile(a.userId) || { uid: a.userId });
+      const bOwner = isPermanentOwnerAccount(getOwnerProfile(b.userId) || { uid: b.userId });
+      if (aOwner && !bOwner) return -1;
+      if (!aOwner && bOwner) return 1;
+      return 0;
+    });
+  const visibleStatuses = [...myStatuses, ...friendsStatuses];
 
   if (activeSubTab === 'groups') {
     return (
       <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none overflow-hidden transition-colors">
-        <div className="w-full max-w-6xl mx-auto px-3 sm:px-5 md:px-6 pt-3 sm:pt-5 md:pt-6 shrink-0">
+        <div className="w-full max-w-6xl mx-auto px-2.5 sm:px-5 md:px-6 pt-2.5 sm:pt-5 md:pt-6 shrink-0">
           {/* Sub-tab Navigation */}
-          <div className="flex items-center gap-2 pb-3 border-b border-neutral-200 dark:border-white/5 overflow-x-auto scrollbar-none">
+          <div className="flex items-center gap-1.5 pb-2.5 border-b border-neutral-200 dark:border-white/5 overflow-x-auto scrollbar-none">
             <button
               type="button"
               onClick={() => setActiveSubTab('status')}
-              className="min-h-[40px] py-2 px-3.5 sm:px-4 rounded-xl text-xs font-semibold flex items-center gap-2 border transition-all whitespace-nowrap shrink-0 text-[var(--text-muted)] hover:text-[var(--text-main)] border-transparent hover:bg-neutral-200/60 dark:hover:bg-neutral-900 cursor-pointer"
+              className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 sm:px-4 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 border transition-all whitespace-nowrap shrink-0 text-[var(--text-muted)] hover:text-[var(--text-main)] border-transparent hover:bg-neutral-200/60 dark:hover:bg-neutral-900 cursor-pointer"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>Status Stories</span>
@@ -158,7 +203,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
             <button
               type="button"
               onClick={() => setActiveSubTab('groups')}
-              className="min-h-[40px] py-2 px-3.5 sm:px-4 rounded-xl text-xs font-semibold flex items-center gap-2 border transition-all whitespace-nowrap shrink-0 bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm cursor-pointer"
+              className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 sm:px-4 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 border transition-all whitespace-nowrap shrink-0 bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm cursor-pointer"
             >
               <Users className="w-3.5 h-3.5" />
               <span>Encrypted Groups</span>
@@ -177,14 +222,14 @@ export const StatusView: React.FC<StatusViewProps> = ({
   }
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-3 sm:p-5 md:p-6 overflow-y-auto transition-colors">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors">
       <div className="w-full max-w-6xl mx-auto flex flex-col flex-1 min-w-0">
       {/* Sub-tab Navigation */}
-      <div className="flex items-center gap-2 pb-3 sm:pb-4 mb-4 border-b border-neutral-200 dark:border-white/5 overflow-x-auto scrollbar-none shrink-0">
+      <div className="flex items-center gap-1.5 pb-2.5 sm:pb-4 mb-3 sm:mb-4 border-b border-neutral-200 dark:border-white/5 overflow-x-auto scrollbar-none shrink-0">
         <button
           type="button"
           onClick={() => setActiveSubTab('status')}
-          className="min-h-[40px] py-2 px-3.5 sm:px-4 rounded-xl text-xs font-semibold flex items-center gap-2 border transition-all whitespace-nowrap shrink-0 bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm cursor-pointer"
+          className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 sm:px-4 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 border transition-all whitespace-nowrap shrink-0 bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm cursor-pointer"
         >
           <Sparkles className="w-3.5 h-3.5" />
           <span>Status Stories</span>
@@ -192,7 +237,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
         <button
           type="button"
           onClick={() => setActiveSubTab('groups')}
-          className="min-h-[40px] py-2 px-3.5 sm:px-4 rounded-xl text-xs font-semibold flex items-center gap-2 border transition-all whitespace-nowrap shrink-0 text-[var(--text-muted)] hover:text-[var(--text-main)] border-transparent hover:bg-neutral-200/60 dark:hover:bg-neutral-900 cursor-pointer"
+          className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 sm:px-4 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 border transition-all whitespace-nowrap shrink-0 text-[var(--text-muted)] hover:text-[var(--text-main)] border-transparent hover:bg-neutral-200/60 dark:hover:bg-neutral-900 cursor-pointer"
         >
           <Users className="w-3.5 h-3.5" />
           <span>Encrypted Groups</span>
@@ -200,12 +245,12 @@ export const StatusView: React.FC<StatusViewProps> = ({
       </div>
 
       {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-neutral-200 dark:border-white/5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 pb-3 sm:pb-4 border-b border-neutral-200 dark:border-white/5">
         <div className="min-w-0">
-          <h1 className="text-base sm:text-lg font-display font-bold gold-gradient-text">
+          <h1 className="text-sm sm:text-lg font-display font-bold gold-gradient-text">
             Status Stories
           </h1>
-          <p className="text-xs text-[var(--text-muted)]">
+          <p className="text-[11px] sm:text-xs text-[var(--text-muted)]">
             Ephemeral 24-hour visual and text moments shared with friends.
           </p>
         </div>
@@ -213,9 +258,9 @@ export const StatusView: React.FC<StatusViewProps> = ({
         <button
           type="button"
           onClick={() => setIsCreatingStatus(true)}
-          className="min-h-[44px] py-2.5 sm:py-2 px-4 rounded-xl gold-button-accent text-xs font-bold text-black uppercase tracking-wider flex items-center justify-center gap-2 hover:gold-glow-sm w-full sm:w-auto shrink-0 cursor-pointer"
+          className="min-h-[34px] sm:min-h-[40px] py-1.5 sm:py-2 px-3 sm:px-4 rounded-xl gold-button-accent text-[11px] sm:text-xs font-bold text-black uppercase tracking-wider flex items-center justify-center gap-1.5 hover:gold-glow-sm w-full sm:w-auto shrink-0 cursor-pointer"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           <span>Post Status</span>
         </button>
       </div>
@@ -241,22 +286,22 @@ export const StatusView: React.FC<StatusViewProps> = ({
               </div>
             </div>
           ) : (
-            <div className="flex gap-3 overflow-x-auto pb-2">
+            <div className="flex gap-2.5 sm:gap-3 overflow-x-auto pb-2">
               {myStatuses.map((st, i) => (
                 <div
                   key={st.id}
                   onClick={() => setActiveStoryIndex(i)}
-                  className="w-32 h-48 rounded-2xl border-2 border-[var(--accent-primary)] overflow-hidden relative cursor-pointer shrink-0 gold-glow-sm"
+                  className="w-24 h-36 sm:w-32 sm:h-48 rounded-2xl border-2 border-[var(--accent-primary)] overflow-hidden relative cursor-pointer shrink-0 gold-glow-sm"
                   style={{ backgroundColor: st.bgColor || '#18181B' }}
                 >
                   {st.mediaUrl ? (
                     <img src={st.mediaUrl} alt="Status" className="w-full h-full object-cover" />
                   ) : (
-                    <div className="p-3 w-full h-full flex items-center justify-center text-center text-xs text-white font-medium break-words">
+                    <div className="p-2.5 sm:p-3 w-full h-full flex items-center justify-center text-center text-[11px] sm:text-xs text-white font-medium break-words">
                       {st.text}
                     </div>
                   )}
-                  <div className="absolute top-2 left-2 text-[10px] font-mono px-1.5 py-0.5 rounded bg-black/60 text-white">
+                  <div className="absolute top-2 left-2 text-[9px] sm:text-[10px] font-mono px-1.5 py-0.5 rounded bg-black/60 text-white">
                     You
                   </div>
                 </div>
@@ -273,31 +318,38 @@ export const StatusView: React.FC<StatusViewProps> = ({
           {friendsStatuses.length === 0 ? (
             <p className="text-xs text-neutral-600">No updates from friends in the last 24 hours.</p>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-              {friendsStatuses.map((st, idx) => (
-                <div
-                  key={st.id}
-                  onClick={() => setActiveStoryIndex(myStatuses.length + idx)}
-                  className="h-52 rounded-2xl border border-[var(--accent-border)] hover:border-[var(--accent-primary)] overflow-hidden relative cursor-pointer shadow-md transition-all group"
-                  style={{ backgroundColor: st.bgColor || '#18181B' }}
-                >
-                  {st.mediaUrl ? (
-                    <img src={st.mediaUrl} alt="Story" className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
-                  ) : (
-                    <div className="p-3 w-full h-full flex items-center justify-center text-center text-xs text-white font-medium break-words">
-                      {st.text}
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 sm:gap-3">
+              {friendsStatuses.map((st, idx) => {
+                const ownerProfile = getOwnerProfile(st.userId);
+                const isOwnerBadge = isPermanentOwnerAccount(ownerProfile);
+                return (
+                  <div
+                    key={st.id}
+                    onClick={() => setActiveStoryIndex(myStatuses.length + idx)}
+                    className="h-40 sm:h-52 rounded-2xl border border-[var(--accent-border)] hover:border-[var(--accent-primary)] overflow-hidden relative cursor-pointer shadow-md transition-all group"
+                    style={{ backgroundColor: st.bgColor || '#18181B' }}
+                  >
+                    {st.mediaUrl ? (
+                      <img src={st.mediaUrl} alt="Story" className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                    ) : (
+                      <div className="p-2.5 sm:p-3 w-full h-full flex items-center justify-center text-center text-[11px] sm:text-xs text-white font-medium break-words">
+                        {st.text}
+                      </div>
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/35 p-2 sm:p-2.5 flex flex-col justify-between">
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span className="text-[10px] font-semibold text-white truncate">
+                          {ownerProfile?.displayName || st.userName}
+                        </span>
+                        {isOwnerBadge && <OwnerBadge compact />}
+                      </div>
+                      <span className="text-[9px] font-mono text-[var(--accent-primary)]">
+                        {new Date(st.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </span>
                     </div>
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/30 p-2.5 flex flex-col justify-between">
-                    <span className="text-[10px] font-semibold text-white truncate max-w-full">
-                      {st.userName}
-                    </span>
-                    <span className="text-[9px] font-mono text-[var(--accent-primary)]">
-                      {new Date(st.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </span>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -306,10 +358,25 @@ export const StatusView: React.FC<StatusViewProps> = ({
       </div>
 
       {/* Story Viewer Modal */}
-      {activeStoryIndex !== null && statuses[activeStoryIndex] && (
+      {activeStoryIndex !== null && visibleStatuses[activeStoryIndex] && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/95 backdrop-blur-xl">
           {(() => {
-            const current = statuses[activeStoryIndex];
+            const current = visibleStatuses[activeStoryIndex];
+            const ownerProfile = getOwnerProfile(current.userId);
+            const isOwnerBadge = isPermanentOwnerAccount(ownerProfile);
+            const allowAvatar =
+              current.userId === currentUserId ||
+              canViewProfilePhoto(
+                currentUserId,
+                current.userId,
+                ownerProfile?.username,
+                ownerProfile,
+                undefined,
+                savedContacts,
+                friendships
+              );
+            const authorAvatar = allowAvatar ? ownerProfile?.photoURL || current.userPhoto : '';
+            const authorName = ownerProfile?.displayName || current.userName;
             return (
               <div
                 className="relative w-full max-w-sm h-[82dvh] max-h-[600px] min-h-[380px] rounded-3xl border border-[var(--accent-border)] gold-glow flex flex-col justify-between overflow-hidden p-4"
@@ -317,12 +384,19 @@ export const StatusView: React.FC<StatusViewProps> = ({
               >
                 {/* Header with progress */}
                 <div className="z-10 flex items-center justify-between text-white">
-                  <div className="flex items-center gap-2">
-                    <div className="w-8 h-8 rounded-full bg-neutral-900 border border-[var(--accent-primary)] flex items-center justify-center font-bold text-xs text-[var(--accent-primary)]">
-                      {current.userName.slice(0, 1).toUpperCase()}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-8 h-8 rounded-full bg-neutral-900 border border-[var(--accent-primary)] flex items-center justify-center font-bold text-xs text-[var(--accent-primary)] overflow-hidden shrink-0">
+                      {authorAvatar ? (
+                        <img src={authorAvatar} alt={authorName} className="w-full h-full object-cover" />
+                      ) : (
+                        authorName.slice(0, 1).toUpperCase()
+                      )}
                     </div>
-                    <div>
-                      <h3 className="text-xs font-bold">{current.userName}</h3>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1 min-w-0">
+                        <h3 className="text-xs font-bold truncate">{authorName}</h3>
+                        {isOwnerBadge && <OwnerBadge compact />}
+                      </div>
                       <p className="text-[10px] text-neutral-400">
                         {new Date(current.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </p>
@@ -382,11 +456,11 @@ export const StatusView: React.FC<StatusViewProps> = ({
                     <ChevronLeft className="w-5 h-5" />
                   </button>
                   <span className="text-[10px] font-mono tabular-nums text-neutral-400">
-                    {activeStoryIndex + 1} of {statuses.length}
+                    {activeStoryIndex + 1} of {visibleStatuses.length}
                   </span>
                   <button
                     type="button"
-                    disabled={activeStoryIndex === statuses.length - 1}
+                    disabled={activeStoryIndex === visibleStatuses.length - 1}
                     onClick={() => setActiveStoryIndex(prev => (prev !== null ? prev + 1 : null))}
                     aria-label="Next story"
                     className="w-10 h-10 rounded-full bg-black/50 hover:bg-black/80 flex items-center justify-center disabled:opacity-30"

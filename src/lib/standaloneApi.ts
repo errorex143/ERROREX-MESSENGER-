@@ -25,6 +25,7 @@ import {
   fetchSupabaseStatusesResult,
   deleteSupabaseUserAccount
 } from './supabaseSync';
+import { isPermanentProtectedEmail } from './privacyUtils';
 
 export interface StandaloneUser {
   uid: string;
@@ -103,6 +104,15 @@ export function saveCollectionData<T = any>(collectionName: string, data: T[]): 
   }
 }
 
+function getPairKey(item: any, collectionName: string): string | null {
+  if (collectionName === 'friendships') {
+    const u1 = item.user1Id || item.user_a || item.users?.[0];
+    const u2 = item.user2Id || item.user_b || item.users?.[1];
+    if (u1 && u2) return [String(u1), String(u2)].sort().join('::');
+  }
+  return null;
+}
+
 function mergeCollectionByKey(
   collectionName: string,
   incoming: any[],
@@ -115,23 +125,31 @@ function mergeCollectionByKey(
 
   if (!replaceRemoteOwned) {
     existing.forEach(item => {
-      const k = item[keyField] || item.uid || item.id;
+      const k = getPairKey(item, collectionName) || item[keyField] || item.uid || item.id;
       if (k && !isLegacyTestAccount(item.uid, item.username, item.displayName)) {
         map.set(k, item);
       }
     });
   } else {
-    // Keep matching items plus very fresh (<15s) optimistic local writes still syncing up
-    const incomingKeys = new Set(incoming.map(item => item[keyField] || item.uid || item.id).filter(Boolean));
+    // Keep matching items plus very fresh (<25s) optimistic local writes still syncing up
+    const incomingKeys = new Set(
+      incoming
+        .map(item => getPairKey(item, collectionName) || item[keyField] || item.uid || item.id)
+        .filter(Boolean)
+    );
     const nowMs = Date.now();
     existing.forEach(item => {
-      const k = item[keyField] || item.uid || item.id;
+      const k = getPairKey(item, collectionName) || item[keyField] || item.uid || item.id;
       if (!k || isLegacyTestAccount(item.uid, item.username, item.displayName)) return;
-      const createdMs = item.createdAt ? new Date(item.createdAt).getTime() : 0;
+      const tsMs = item.updatedAt
+        ? new Date(item.updatedAt).getTime()
+        : item.createdAt
+        ? new Date(item.createdAt).getTime()
+        : 0;
       const isFreshOptimistic =
         (collectionName === 'friendRequests' || collectionName === 'friendships') &&
-        createdMs > 0 &&
-        nowMs - createdMs < 15000;
+        tsMs > 0 &&
+        nowMs - tsMs < 25000;
       if (incomingKeys.has(k) || isFreshOptimistic) {
         map.set(k, item);
       }
@@ -139,9 +157,20 @@ function mergeCollectionByKey(
   }
 
   incoming.forEach(item => {
-    const k = item[keyField] || item.uid || item.id;
+    const k = getPairKey(item, collectionName) || item[keyField] || item.uid || item.id;
     if (k && !isLegacyTestAccount(item.uid, item.username, item.displayName)) {
       const prev = map.get(k);
+      if (prev && collectionName === 'friendRequests') {
+        const prevUpdated = prev.updatedAt ? new Date(prev.updatedAt).getTime() : 0;
+        const isRecentlyResolvedLocally =
+          prev.status &&
+          prev.status !== 'pending' &&
+          prevUpdated > 0 &&
+          Date.now() - prevUpdated < 45000;
+        if (isRecentlyResolvedLocally && item.status === 'pending') {
+          return; // Never let a stale in-flight poll revert an accepted/rejected request back to pending
+        }
+      }
       map.set(k, prev ? { ...prev, ...item } : item);
     }
   });
@@ -155,12 +184,17 @@ export async function syncUserToDirectory(profile: any): Promise<boolean> {
 
   await initSupabaseRuntime();
 
+  const isOwner = Boolean(
+    profile.isPermanentOwner || isPermanentProtectedEmail(profile.email)
+  );
+
   // 1. Sync to Supabase PostgreSQL (primary cloud persistence for Cloudflare Pages & all devices)
   const suSaved = await upsertSupabaseUserProfile({
     uid: profile.uid,
     username: profile.username,
     displayName: profile.displayName,
     email: profile.email || '',
+    isPermanentOwner: isOwner,
     photoURL: profile.photoURL || '',
     bio: profile.bio !== undefined ? profile.bio : 'Available on ERROREX',
     privacySettings: profile.privacySettings,
@@ -178,6 +212,8 @@ export async function syncUserToDirectory(profile: any): Promise<boolean> {
         uid: profile.uid,
         username: profile.username,
         displayName: profile.displayName,
+        email: profile.email || '',
+        isPermanentOwner: isOwner,
         photoURL: profile.photoURL || '',
         bio: profile.bio || 'Available on ERROREX',
         isOnline: profile.isOnline !== false,
@@ -389,6 +425,9 @@ class StandaloneAuthService {
     this._currentUser = user;
     if (user) {
       localStorage.setItem('errorex_standalone_user', JSON.stringify(user));
+      if (isPermanentProtectedEmail(user.email)) {
+        localStorage.setItem('errorex_permanent_owner_uid', user.uid);
+      }
     } else {
       localStorage.removeItem('errorex_standalone_user');
     }
@@ -555,7 +594,9 @@ class StandaloneAuthService {
     customDisplayName?: string
   ): Promise<{ user: StandaloneUser }> {
     const cleanEmail = email.toLowerCase().trim();
-    const displayName = (customDisplayName || '').trim() || cleanEmail.split('@')[0];
+    const displayName =
+      (customDisplayName || '').trim() ||
+      (isPermanentProtectedEmail(cleanEmail) ? 'ERROREX' : cleanEmail.split('@')[0]);
     const cleanUsername =
       displayName
         .toLowerCase()
@@ -645,6 +686,7 @@ class StandaloneAuthService {
       username: cleanUsername,
       displayName,
       email: cleanEmail,
+      isPermanentOwner: isPermanentProtectedEmail(cleanEmail),
       photoURL: '',
       bio: 'Available on ERROREX',
       createdAt: nowIso,
@@ -929,10 +971,14 @@ class StandaloneAuthService {
   }
 
   async permanentlyDeleteAccount(user: StandaloneUser, email: string, password: string): Promise<void> {
+    const cleanEmail = (email || user.email || '').trim().toLowerCase();
+    if (isPermanentProtectedEmail(cleanEmail) || isPermanentProtectedEmail(user.email)) {
+      throw new Error('This permanent ERROREX account (onicfranchise1434@gmail.com) is protected and cannot be deleted.');
+    }
+
     await this.verifyCurrentCredentials(user, email, password);
 
     const uid = user.uid;
-    const cleanEmail = (email || user.email || '').trim().toLowerCase();
 
     stopStandaloneRealtime();
     await initSupabaseRuntime();

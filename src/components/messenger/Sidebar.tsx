@@ -1,5 +1,7 @@
 import React from 'react';
 import { CrownLogo } from '../common/CrownLogo';
+import { OwnerBadge } from '../common/OwnerBadge';
+import { isPermanentOwnerAccount } from '../../lib/privacyUtils';
 import { useAuth } from '../../context/AuthContext';
 import {
   MessageSquare,
@@ -146,9 +148,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </div>
             <div className="hidden lg:flex flex-col overflow-hidden text-left min-w-0">
-              <span className="text-xs font-semibold text-[var(--text-main)] truncate">
-                {userProfile?.displayName || 'User'}
-              </span>
+              <div className="flex items-center gap-1 min-w-0">
+                <span className="text-xs font-semibold text-[var(--text-main)] truncate">
+                  {userProfile?.displayName || 'User'}
+                </span>
+                {isPermanentOwnerAccount(userProfile) && <OwnerBadge compact />}
+              </div>
               <span className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
                 @{userProfile?.username || 'member'}
               </span>
@@ -194,7 +199,7 @@ export const MobileBottomNav: React.FC<SidebarProps> = ({
   return (
     <nav
       aria-label="Mobile Navigation"
-      className="md:hidden w-full bg-[var(--bg-sidebar)]/95 backdrop-blur-xl border-t border-[var(--accent-border)] grid grid-cols-5 items-center px-1.5 pt-1 pb-[max(0.4rem,env(safe-area-inset-bottom))] shrink-0 z-30 shadow-[0_-8px_24px_rgba(0,0,0,0.12)] select-none"
+      className="md:hidden w-full bg-[var(--bg-sidebar)]/95 backdrop-blur-xl border-t border-[var(--accent-border)] grid grid-cols-5 items-center px-1 pt-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] shrink-0 z-30 shadow-[0_-8px_24px_rgba(0,0,0,0.12)] select-none"
     >
       {navItems.map(item => {
         const Icon = item.icon;
@@ -213,7 +218,7 @@ export const MobileBottomNav: React.FC<SidebarProps> = ({
                 onSelectTab(item.id);
               }
             }}
-            className={`relative min-h-[50px] flex flex-col items-center justify-center gap-1 rounded-2xl px-1 py-1.5 transition-all active:scale-95 cursor-pointer ${
+            className={`relative min-h-[42px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 transition-all active:scale-95 cursor-pointer ${
               isActive
                 ? 'text-[var(--accent-primary)] font-semibold'
                 : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -221,17 +226,17 @@ export const MobileBottomNav: React.FC<SidebarProps> = ({
           >
             {/* Active top indicator bar */}
             {isActive && (
-              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-6 h-[2.5px] rounded-full bg-[var(--accent-primary)]" />
+              <span className="absolute top-0 left-1/2 -translate-x-1/2 w-5 h-[2px] rounded-full bg-[var(--accent-primary)]" />
             )}
             <span className="relative flex items-center justify-center">
-              <Icon className="w-[19px] h-[19px] shrink-0" />
+              <Icon className="w-[17px] h-[17px] shrink-0" />
               {item.badge !== undefined && item.badge > 0 && (
-                <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-[9px] font-mono tabular-nums font-bold bg-[var(--accent-primary)] text-black flex items-center justify-center shadow-sm">
+                <span className="absolute -top-1.5 -right-2 min-w-[15px] h-3.5 px-1 rounded-full text-[8.5px] font-mono tabular-nums font-bold bg-[var(--accent-primary)] text-black flex items-center justify-center shadow-sm">
                   {item.badge > 99 ? '99+' : item.badge}
                 </span>
               )}
             </span>
-            <span className="text-[10px] leading-none whitespace-nowrap truncate max-w-full">
+            <span className="text-[9.5px] leading-none whitespace-nowrap truncate max-w-full">
               {item.label}
             </span>
           </button>

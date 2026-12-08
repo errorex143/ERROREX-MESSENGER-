@@ -3,6 +3,8 @@ import { useAuth } from '../../context/AuthContext';
 import { chatStore } from '../../lib/chatStore';
 import { AvatarPreviewModal } from '../common/AvatarPreviewModal';
 import { AvatarCropModal } from '../common/AvatarCropModal';
+import { OwnerBadge } from '../common/OwnerBadge';
+import { isPermanentOwnerAccount } from '../../lib/privacyUtils';
 import {
   Camera,
   Check,
@@ -104,32 +106,37 @@ export const ProfileView: React.FC = () => {
     setTimeout(() => setMessage(null), 3500);
   };
 
+  const isPermanentOwner = isPermanentOwnerAccount(userProfile || storedProfile);
+
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-3 sm:p-5 md:p-6 overflow-y-auto transition-colors">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors">
       <div className="w-full max-w-3xl mx-auto flex flex-col min-w-0 pb-6">
       {/* Top Header */}
-      <div className="pb-4 border-b border-neutral-200 dark:border-white/5">
-        <h1 className="text-base sm:text-lg font-display font-bold gold-gradient-text flex items-center gap-2">
-          <span>Profile & Identity</span>
-        </h1>
-        <p className="text-xs text-[var(--text-muted)]">
+      <div className="pb-2.5 sm:pb-4 border-b border-neutral-200 dark:border-white/5">
+        <div className="flex items-center gap-2 flex-wrap">
+          <h1 className="text-sm sm:text-lg font-display font-bold gold-gradient-text flex items-center gap-2">
+            <span>Profile &amp; Identity</span>
+          </h1>
+          {isPermanentOwner && <OwnerBadge showPermanent />}
+        </div>
+        <p className="text-[11px] sm:text-xs text-[var(--text-muted)]">
           Manage your personal profile picture, display name, and about status.
         </p>
       </div>
 
-      <div className="mt-5 sm:mt-6 w-full max-w-2xl">
-        <form onSubmit={handleSubmit} className="space-y-5 sm:space-y-6">
+      <div className="mt-3.5 sm:mt-6 w-full max-w-2xl">
+        <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-6">
           {message && (
-            <div className="p-3.5 rounded-2xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2 shadow-sm">
+            <div className="p-2.5 sm:p-3.5 rounded-xl sm:rounded-2xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2 shadow-sm">
               <Check className="w-4 h-4 text-emerald-400 shrink-0" />
               <span>{message}</span>
             </div>
           )}
 
           {/* Profile DP / Avatar Section */}
-          <div className="p-4 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex flex-col sm:flex-row items-center gap-4 sm:gap-5 shadow-sm">
+          <div className="p-3 sm:p-5 rounded-xl sm:rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex flex-col sm:flex-row items-center gap-3 sm:gap-5 shadow-sm">
             <div className="relative group shrink-0">
-              <div className="w-24 h-24 rounded-full bg-neutral-200 dark:bg-neutral-900 border-2 border-[var(--accent-border)] gold-glow flex items-center justify-center text-[var(--accent-primary)] font-bold text-3xl overflow-hidden shadow-lg">
+              <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-full bg-neutral-200 dark:bg-neutral-900 border-2 border-[var(--accent-border)] gold-glow flex items-center justify-center text-[var(--accent-primary)] font-bold text-2xl sm:text-3xl overflow-hidden shadow-lg">
                 {photoURL ? (
                   <img src={photoURL} alt="Profile DP" className="w-full h-full object-cover" />
                 ) : (
@@ -141,7 +148,7 @@ export const ProfileView: React.FC = () => {
                 onClick={() => fileInputRef.current?.click()}
                 className="absolute inset-0 bg-black/60 rounded-full opacity-0 group-hover:opacity-100 flex flex-col items-center justify-center text-white text-[10px] transition-opacity cursor-pointer"
               >
-                <Camera className="w-6 h-6 mb-1 text-[var(--accent-primary)]" />
+                <Camera className="w-5 h-5 mb-1 text-[var(--accent-primary)]" />
                 <span>Change DP</span>
               </button>
               <input
@@ -153,24 +160,32 @@ export const ProfileView: React.FC = () => {
               />
             </div>
 
-            <div className="flex-1 text-center sm:text-left space-y-2">
+            <div className="flex-1 text-center sm:text-left space-y-2 min-w-0">
               <div>
-                <h2 className="text-sm font-bold text-[var(--text-main)]">{displayName || 'User'}</h2>
-                <p className="text-xs font-mono text-[var(--accent-primary)]">@{username}</p>
+                <div className="flex items-center justify-center sm:justify-start gap-1.5 flex-wrap">
+                  <h2 className="text-[13px] sm:text-sm font-bold text-[var(--text-main)]">{displayName || 'User'}</h2>
+                  {isPermanentOwner && <OwnerBadge showPermanent compact />}
+                </div>
+                <p className="text-[11px] sm:text-xs font-mono text-[var(--accent-primary)]">@{username}</p>
+                {bio && (
+                  <p className="text-[11px] sm:text-xs text-[var(--text-muted)] mt-1 whitespace-pre-wrap break-words leading-relaxed">
+                    {bio}
+                  </p>
+                )}
               </div>
 
-              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 pt-0.5">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[40px] py-2 px-3.5 rounded-xl gold-button text-xs font-semibold text-[var(--accent-primary)] hover:gold-glow-sm transition-all cursor-pointer"
+                  className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 rounded-xl gold-button text-[11px] sm:text-xs font-semibold text-[var(--accent-primary)] hover:gold-glow-sm transition-all cursor-pointer"
                 >
                   Upload New DP
                 </button>
                 <button
                   type="button"
                   onClick={() => setIsDpPreviewOpen(true)}
-                  className="min-h-[40px] py-2 px-3.5 rounded-xl border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5 transition-all cursor-pointer"
+                  className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 rounded-xl border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[11px] sm:text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5 transition-all cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
                   <span>View DP</span>
@@ -180,7 +195,7 @@ export const ProfileView: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setCropSourceUrl(photoURL)}
-                      className="min-h-[40px] py-2 px-3 rounded-xl border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5 transition-all cursor-pointer"
+                      className="min-h-[34px] sm:min-h-[40px] py-1.5 px-2.5 sm:px-3 rounded-xl border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[11px] sm:text-xs font-semibold text-[var(--text-main)] flex items-center gap-1 transition-all cursor-pointer"
                     >
                       <Crop className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
                       <span>Crop DP</span>
@@ -188,7 +203,7 @@ export const ProfileView: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleRemovePhoto}
-                      className="min-h-[40px] py-2 px-3 rounded-xl border border-[var(--accent-border)] text-xs text-[var(--text-muted)] hover:text-rose-400 transition-colors cursor-pointer"
+                      className="min-h-[34px] sm:min-h-[40px] py-1.5 px-2.5 sm:px-3 rounded-xl border border-[var(--accent-border)] text-[11px] sm:text-xs text-[var(--text-muted)] hover:text-rose-400 transition-colors cursor-pointer"
                     >
                       Remove Photo
                     </button>
@@ -227,7 +242,7 @@ export const ProfileView: React.FC = () => {
                 </span>
               </div>
               <div className="relative">
-                <User className="w-4 h-4 absolute left-3.5 top-3.5 sm:top-3 text-neutral-500" />
+                <User className="w-3.5 h-3.5 sm:w-4 sm:h-4 absolute left-3 top-2.5 sm:top-3 text-neutral-500" />
                 <input
                   type="text"
                   required
@@ -235,7 +250,7 @@ export const ProfileView: React.FC = () => {
                   value={displayName}
                   onChange={e => setDisplayName(e.target.value)}
                   placeholder="Enter your name"
-                  className="w-full pl-10 pr-4 py-2.5 text-base sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none transition-colors"
+                  className="w-full pl-9 pr-3 py-2 text-[12.5px] sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none transition-colors"
                 />
               </div>
               <p className="mt-1 text-[10px] text-[var(--text-muted)]">
@@ -255,7 +270,7 @@ export const ProfileView: React.FC = () => {
                 </span>
               </div>
               <div className="relative">
-                <span className="absolute left-3.5 top-3 sm:top-2.5 text-sm sm:text-xs font-mono text-[var(--accent-primary)] font-bold">@</span>
+                <span className="absolute left-3 top-2 sm:top-2.5 text-xs font-mono text-[var(--accent-primary)] font-bold">@</span>
                 <input
                   type="text"
                   required
@@ -263,10 +278,10 @@ export const ProfileView: React.FC = () => {
                   value={username}
                   onChange={e => setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))}
                   placeholder="your_handle"
-                  className="w-full pl-9 pr-4 py-2.5 text-base sm:text-xs font-mono rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--accent-primary)] focus:outline-none transition-colors"
+                  className="w-full pl-8 pr-3 py-2 text-[12.5px] sm:text-xs font-mono rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--accent-primary)] focus:outline-none transition-colors"
                 />
               </div>
-              <div className="mt-1.5 p-2 rounded-xl bg-neutral-200/50 dark:bg-neutral-900/60 border border-[var(--accent-border)] flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+              <div className="mt-1.5 p-2 rounded-xl bg-neutral-200/50 dark:bg-neutral-900/60 border border-[var(--accent-border)] flex items-center gap-2 text-[10.5px] sm:text-[11px] text-[var(--text-muted)]">
                 <Info className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
                 <span className="min-w-0 break-words">
                   Your custom ERROREX username <strong>(@{username})</strong> for finding contacts and receiving messages.
@@ -281,18 +296,18 @@ export const ProfileView: React.FC = () => {
                   About / Bio Status
                 </label>
                 <span className="text-[10px] text-neutral-500 font-mono tabular-nums">
-                  {bio.length}/80
+                  {bio.length}/100
                 </span>
               </div>
               <div className="relative mb-2">
-                <FileText className="w-4 h-4 absolute left-3.5 top-3.5 sm:top-3 text-neutral-500" />
+                <FileText className="w-3.5 h-3.5 sm:w-4 sm:h-4 absolute left-3 top-2.5 sm:top-3 text-neutral-500" />
                 <textarea
                   rows={2}
-                  maxLength={80}
+                  maxLength={100}
                   value={bio}
-                  onChange={e => setBio(e.target.value.slice(0, 80))}
-                  placeholder="Tell your contacts about yourself (max 80 chars)..."
-                  className="w-full pl-10 pr-4 py-2.5 text-base sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none transition-colors"
+                  onChange={e => setBio(e.target.value.slice(0, 100))}
+                  placeholder="Tell your contacts about yourself (max 100 chars)..."
+                  className="w-full pl-9 pr-3 py-2 text-[12.5px] sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none transition-colors"
                 />
               </div>
 
@@ -304,8 +319,8 @@ export const ProfileView: React.FC = () => {
                     <button
                       key={idx}
                       type="button"
-                      onClick={() => setBio(preset.slice(0, 80))}
-                      className={`py-1 px-2.5 rounded-lg text-[11px] border transition-colors cursor-pointer ${
+                      onClick={() => setBio(preset.slice(0, 100))}
+                      className={`py-1 px-2 rounded-lg text-[10.5px] sm:text-[11px] border transition-colors cursor-pointer ${
                         bio === preset
                           ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] font-semibold'
                           : 'border-neutral-300 dark:border-neutral-800 text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -319,11 +334,11 @@ export const ProfileView: React.FC = () => {
             </div>
           </div>
 
-          <div className="pt-2">
+          <div className="pt-1">
             <button
               type="submit"
               disabled={saving}
-              className="w-full sm:w-auto min-h-[44px] py-3 px-8 rounded-xl gold-button-accent text-xs font-bold text-black uppercase tracking-wider disabled:opacity-50 hover:gold-glow-sm transition-all cursor-pointer"
+              className="w-full sm:w-auto min-h-[38px] sm:min-h-[42px] py-2 px-6 rounded-xl gold-button-accent text-[11px] sm:text-xs font-bold text-black uppercase tracking-wider disabled:opacity-50 hover:gold-glow-sm transition-all cursor-pointer"
             >
               {saving ? 'Saving...' : 'Save Profile Changes'}
             </button>
@@ -369,7 +384,8 @@ export const ProfileView: React.FC = () => {
                 photoURL: photoURL || null,
                 bio,
                 isOnline: true,
-                showOnlineStatus: true
+                showOnlineStatus: true,
+                isPermanentOwner
               }
             : null
         }
@@ -381,6 +397,10 @@ export const ProfileView: React.FC = () => {
         onConfirm={cropped => {
           setPhotoURL(cropped);
           setCropSourceUrl(null);
+          chatStore.saveUserProfile({ photoURL: cropped });
+          void updateUserProfile({ photoURL: cropped }).catch(() => {});
+          setMessage('Profile DP cropped and applied!');
+          setTimeout(() => setMessage(null), 3500);
         }}
         onCancel={() => setCropSourceUrl(null)}
       />

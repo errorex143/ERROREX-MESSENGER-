@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import * as webpush from 'web-push';
 import { generateErrorexAiFallback } from './src/lib/errorexAiEngine';
 import { generateServerAiReply, generateServerAiStream } from './src/lib/serverAiRunner';
 
@@ -276,6 +277,7 @@ interface DirectoryUser {
   uid: string;
   username: string;
   displayName: string;
+  email?: string;
   photoURL?: string;
   bio?: string;
   isOnline?: boolean;
@@ -283,6 +285,8 @@ interface DirectoryUser {
   createdAt?: string;
   updatedAt?: string;
 }
+
+const PERMANENT_ERROREX_EMAIL = 'onicfranchise1434@gmail.com';
 
 const USERS_DIR_FILE = path.resolve(__dirname, 'users_directory.json');
 
@@ -321,11 +325,13 @@ const usersDirectory = loadUsersDirectory();
 // Get all users who use this website
 app.get('/api/users', (_req: Request, res: Response) => {
   try {
-    const list = Array.from(usersDirectory.values()).sort((a, b) => {
-      if (a.isOnline && !b.isOnline) return -1;
-      if (!a.isOnline && b.isOnline) return 1;
-      return (b.updatedAt || '').localeCompare(a.updatedAt || '');
-    });
+    const list = Array.from(usersDirectory.values())
+      .sort((a, b) => {
+        if (a.isOnline && !b.isOnline) return -1;
+        if (!a.isOnline && b.isOnline) return 1;
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      })
+      .map(({ email: _hiddenEmail, ...publicUser }) => publicUser);
     res.json({ users: list });
   } catch (error) {
     console.error('Error in GET /api/users:', error);
@@ -336,7 +342,7 @@ app.get('/api/users', (_req: Request, res: Response) => {
 // Register or update user in shared website directory
 app.post('/api/users/sync', (req: Request, res: Response) => {
   try {
-    const { uid, username, displayName, photoURL, bio, isOnline, lastSeen, createdAt } = req.body || {};
+    const { uid, username, displayName, email, photoURL, bio, isOnline, lastSeen, createdAt } = req.body || {};
     if (!uid || typeof uid !== 'string') {
       return res.status(400).json({ error: 'Valid uid is required' });
     }
@@ -345,15 +351,21 @@ app.post('/api/users/sync', (req: Request, res: Response) => {
     }
 
     const existing = usersDirectory.get(uid);
+    const normalizedEmail =
+      typeof email === 'string' && email.trim()
+        ? email.trim().toLowerCase()
+        : existing?.email;
+    const isPermanentRoot = normalizedEmail === PERMANENT_ERROREX_EMAIL;
     const nowIso = new Date().toISOString();
     const record: DirectoryUser = {
       uid,
       username: (typeof username === 'string' && username.trim())
         ? username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_')
-        : existing?.username || `user_${uid.slice(0, 6)}`,
+        : existing?.username || (isPermanentRoot ? 'errorex' : `user_${uid.slice(0, 6)}`),
       displayName: (typeof displayName === 'string' && displayName.trim())
         ? displayName.trim()
-        : existing?.displayName || 'ERROREX Member',
+        : existing?.displayName || (isPermanentRoot ? 'ERROREX' : 'ERROREX Member'),
+      ...(normalizedEmail ? { email: normalizedEmail } : {}),
       photoURL: typeof photoURL === 'string' ? photoURL : (existing?.photoURL || ''),
       bio: typeof bio === 'string' ? bio : (existing?.bio || 'Available on ERROREX'),
       isOnline: typeof isOnline === 'boolean' ? isOnline : (existing?.isOnline ?? true),
@@ -364,7 +376,8 @@ app.post('/api/users/sync', (req: Request, res: Response) => {
 
     usersDirectory.set(uid, record);
     saveUsersDirectory(usersDirectory);
-    res.json({ success: true, user: record });
+    const { email: _hiddenEmail, ...publicRecord } = record;
+    res.json({ success: true, user: publicRecord });
   } catch (error) {
     console.error('Error in POST /api/users/sync:', error);
     res.status(500).json({ error: 'Failed to sync user profile' });
@@ -374,10 +387,22 @@ app.post('/api/users/sync', (req: Request, res: Response) => {
 // Permanently remove user from local Express directory and PIN store
 app.post('/api/users/delete', (req: Request, res: Response) => {
   try {
-    const { uid } = req.body || {};
+    const { uid, email } = req.body || {};
     if (!uid || typeof uid !== 'string') {
       return res.status(400).json({ error: 'Valid uid is required' });
     }
+    const existing = usersDirectory.get(uid);
+    const candidateEmail = (
+      (typeof email === 'string' ? email : '') ||
+      existing?.email ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    if (candidateEmail === PERMANENT_ERROREX_EMAIL) {
+      return res.status(403).json({ error: 'Permanent ERROREX account cannot be deleted.' });
+    }
+
     usersDirectory.delete(uid);
     saveUsersDirectory(usersDirectory);
     localPins.delete(uid);
@@ -390,6 +415,169 @@ app.post('/api/users/delete', (req: Request, res: Response) => {
   }
 });
 
+// --- WEB PUSH (VAPID) FOR CLOSED-WEBSITE & OFFLINE-RECONNECT ALERTS ---
+const VAPID_FILE = path.resolve(__dirname, 'vapid_keys.json');
+const PUSH_SUBS_FILE = path.resolve(__dirname, 'push_subscriptions.json');
+
+interface VapidKeys {
+  publicKey: string;
+  privateKey: string;
+}
+
+function loadOrGenerateVapidKeys(): VapidKeys {
+  const envPub = (process.env.VAPID_PUBLIC_KEY || '').trim();
+  const envPriv = (process.env.VAPID_PRIVATE_KEY || '').trim();
+  if (envPub && envPriv) {
+    return { publicKey: envPub, privateKey: envPriv };
+  }
+  try {
+    if (fs.existsSync(VAPID_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf8'));
+      if (parsed?.publicKey && parsed?.privateKey) {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.warn('Could not read vapid_keys.json:', e);
+  }
+  const generated = webpush.generateVAPIDKeys();
+  try {
+    fs.writeFileSync(VAPID_FILE, JSON.stringify(generated, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('Could not persist vapid_keys.json:', e);
+  }
+  return generated;
+}
+
+const vapidKeys = loadOrGenerateVapidKeys();
+webpush.setVapidDetails('mailto:alerts@errorex.local', vapidKeys.publicKey, vapidKeys.privateKey);
+
+function loadPushSubscriptions(): Map<string, webpush.PushSubscription[]> {
+  const map = new Map<string, webpush.PushSubscription[]>();
+  try {
+    if (fs.existsSync(PUSH_SUBS_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(PUSH_SUBS_FILE, 'utf8'));
+      for (const [uid, list] of Object.entries(raw || {})) {
+        if (Array.isArray(list)) {
+          map.set(uid, list as webpush.PushSubscription[]);
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('Could not read push_subscriptions.json:', e);
+  }
+  return map;
+}
+
+function savePushSubscriptions(map: Map<string, webpush.PushSubscription[]>) {
+  try {
+    const obj: Record<string, webpush.PushSubscription[]> = {};
+    for (const [k, v] of map.entries()) {
+      obj[k] = v;
+    }
+    fs.writeFileSync(PUSH_SUBS_FILE, JSON.stringify(obj, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('Could not write push_subscriptions.json:', e);
+  }
+}
+
+const pushSubscriptionsMap = loadPushSubscriptions();
+
+app.get('/api/push/vapid-public-key', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ publicKey: vapidKeys.publicKey, supported: true });
+});
+
+app.post('/api/push/subscribe', (req: Request, res: Response) => {
+  try {
+    const { uid, subscription } = req.body || {};
+    if (!uid || typeof uid !== 'string' || !subscription?.endpoint) {
+      return res.status(400).json({ error: 'Valid uid and push subscription required' });
+    }
+    const existing = pushSubscriptionsMap.get(uid) || [];
+    const filtered = existing.filter(s => s.endpoint !== subscription.endpoint);
+    filtered.push(subscription);
+    pushSubscriptionsMap.set(uid, filtered.slice(-10));
+    savePushSubscriptions(pushSubscriptionsMap);
+    res.json({ success: true, count: filtered.length });
+  } catch (error) {
+    console.error('Error in /api/push/subscribe:', error);
+    res.status(500).json({ error: 'Failed to save push subscription' });
+  }
+});
+
+app.post('/api/push/unsubscribe', (req: Request, res: Response) => {
+  try {
+    const { uid, endpoint } = req.body || {};
+    if (!uid || typeof uid !== 'string') {
+      return res.status(400).json({ error: 'Valid uid required' });
+    }
+    if (endpoint) {
+      const next = (pushSubscriptionsMap.get(uid) || []).filter(s => s.endpoint !== endpoint);
+      pushSubscriptionsMap.set(uid, next);
+    } else {
+      pushSubscriptionsMap.delete(uid);
+    }
+    savePushSubscriptions(pushSubscriptionsMap);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Error in /api/push/unsubscribe:', error);
+    res.status(500).json({ error: 'Failed to remove push subscription' });
+  }
+});
+
+app.post('/api/push/notify', async (req: Request, res: Response) => {
+  try {
+    const { recipientIds, alertType = 'message', conversationId, tag } = req.body || {};
+    if (!Array.isArray(recipientIds) || recipientIds.length === 0) {
+      return res.json({ sent: 0 });
+    }
+
+    // Strictly stealth Calculator-only payload — never transmits private message text or sender name over push relays
+    const payload = JSON.stringify({
+      kind: 'calc_alert',
+      alertType,
+      conversationId: conversationId || null,
+      tag: tag || `calc-alert-${Date.now()}`,
+      ts: new Date().toISOString()
+    });
+
+    let sent = 0;
+    let dirty = false;
+
+    for (const targetUid of recipientIds) {
+      if (!targetUid || typeof targetUid !== 'string') continue;
+      const subs = pushSubscriptionsMap.get(targetUid) || [];
+      if (subs.length === 0) continue;
+
+      const alive: webpush.PushSubscription[] = [];
+      for (const sub of subs) {
+        try {
+          await webpush.sendNotification(sub, payload, {
+            TTL: 86400, // Queue up to 24 hours when recipient is offline
+            urgency: 'high'
+          });
+          alive.push(sub);
+          sent += 1;
+        } catch (err: any) {
+          const status = err?.statusCode;
+          if (status === 404 || status === 410) {
+            dirty = true; // Prune expired endpoint
+          } else {
+            alive.push(sub);
+          }
+        }
+      }
+      pushSubscriptionsMap.set(targetUid, alive);
+    }
+
+    if (dirty) savePushSubscriptions(pushSubscriptionsMap);
+    res.json({ sent });
+  } catch (error) {
+    console.error('Error in /api/push/notify:', error);
+    res.status(500).json({ error: 'Failed to dispatch push notifications' });
+  }
+});
 
 // ERROREX AI Multilingual Chat Endpoint (supports fast SSE streaming + JSON)
 app.post('/api/ai/chat', async (req: Request, res: Response) => {

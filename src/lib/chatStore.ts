@@ -1,8 +1,11 @@
 import { Conversation, ChatMessage, ContactItem, PrivacySettings, UserProfile } from '../types';
-import { supabase, isSupabaseConfigured, initSupabaseRuntime } from './supabase';
+import { supabase, isSupabaseConfigured, initSupabaseRuntime, getSupabaseCredentials } from './supabase';
+import { triggerPushNotificationForUsers, syncServiceWorkerState } from './notifications';
+import { isPermanentOwnerAccount } from './privacyUtils';
 import {
   generateUUID,
   getDeterministicDirectConversationId,
+  getSelfConversationId,
   isLegacyTestAccount,
   isUserCurrentlyOnline,
   upsertSupabaseConversation,
@@ -37,8 +40,82 @@ try {
 const initialContacts: ContactItem[] = [];
 const initialMessages: Record<string, ChatMessage[]> = {};
 
+export interface IncomingMessageEvent {
+  message: ChatMessage;
+  conversation?: Conversation;
+}
+
 type Listener = () => void;
+type IncomingListener = (event: IncomingMessageEvent) => void;
 const listeners: Listener[] = [];
+const incomingMessageListeners: IncomingListener[] = [];
+
+const NOTIFIED_IDS_STORAGE_KEY = 'errorex_notified_msg_ids_v2';
+const NOTIF_HYDRATED_PREFIX = 'errorex_notif_hydrated_';
+const notifiedMessageIds = new Set<string>();
+try {
+  if (typeof localStorage !== 'undefined') {
+    const raw = localStorage.getItem(NOTIFIED_IDS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) parsed.forEach(id => notifiedMessageIds.add(String(id)));
+    }
+  }
+} catch {
+  // quiet
+}
+
+function markMessageNotified(msgId: string) {
+  notifiedMessageIds.add(msgId);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const arr = Array.from(notifiedMessageIds).slice(-300);
+      localStorage.setItem(NOTIFIED_IDS_STORAGE_KEY, JSON.stringify(arr));
+    }
+  } catch {
+    // quiet
+  }
+}
+
+const ONCE_VOICE_CONSUMED_KEY = 'errorex_once_voice_consumed_v1';
+const ONCE_VOICE_STARTED_KEY = 'errorex_once_voice_started_v1';
+
+function readOnceVoiceSet(key: string): Set<string> {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return new Set(parsed.map(String));
+      }
+    }
+  } catch {
+    // quiet
+  }
+  return new Set();
+}
+
+function readConsumedOnceVoiceSet(): Set<string> {
+  return readOnceVoiceSet(ONCE_VOICE_CONSUMED_KEY);
+}
+
+function markOnceVoiceKeyLocally(storageKey: string, messageId: string, userId: string): void {
+  if (!messageId || !userId) return;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const set = readOnceVoiceSet(storageKey);
+      set.add(`${messageId}::${userId}`);
+      const arr = Array.from(set).slice(-500);
+      localStorage.setItem(storageKey, JSON.stringify(arr));
+    }
+  } catch {
+    // quiet
+  }
+}
+
+function markOnceVoiceConsumedLocally(messageId: string, userId: string): void {
+  markOnceVoiceKeyLocally(ONCE_VOICE_CONSUMED_KEY, messageId, userId);
+}
 
 function notifyListeners() {
   listeners.forEach(fn => {
@@ -50,10 +127,23 @@ function notifyListeners() {
   });
 }
 
+function emitIncomingMessage(event: IncomingMessageEvent) {
+  incomingMessageListeners.forEach(fn => {
+    try {
+      fn(event);
+    } catch {
+      // quiet
+    }
+  });
+}
+
 let chatRealtimeChannel: any = null;
 let chatRealtimeUid: string | null = null;
 let chatPollTimer: any = null;
+let lastBackgroundPollMs = 0;
 let activeHydratePromise: Promise<void> | null = null;
+const initialHydrationDoneUids = new Set<string>();
+let cleanupWakeListeners: (() => void) | null = null;
 
 function getLocalReadAtMap(): Record<string, string> {
   try {
@@ -97,6 +187,14 @@ export const chatStore = {
     };
   },
 
+  subscribeIncomingMessages(fn: IncomingListener) {
+    incomingMessageListeners.push(fn);
+    return () => {
+      const idx = incomingMessageListeners.indexOf(fn);
+      if (idx !== -1) incomingMessageListeners.splice(idx, 1);
+    };
+  },
+
   stopRealtime() {
     if (chatRealtimeChannel && supabase) {
       try {
@@ -111,22 +209,39 @@ export const chatStore = {
       clearInterval(chatPollTimer);
       chatPollTimer = null;
     }
+    if (cleanupWakeListeners) {
+      cleanupWakeListeners();
+      cleanupWakeListeners = null;
+    }
   },
 
-  mergeRemoteMessages(conversationId: string, remoteMsgs: ChatMessage[], currentUid?: string) {
+  mergeRemoteMessages(
+    conversationId: string,
+    remoteMsgs: ChatMessage[],
+    currentUid?: string,
+    suppressHistorical: boolean = false
+  ) {
     const localMsgs = this.getMessages(conversationId);
     const msgMap = new Map<string, ChatMessage>();
     localMsgs.forEach(m => msgMap.set(m.id, m));
 
     const toMarkDelivered: ChatMessage[] = [];
+    const newlyArrived: ChatMessage[] = [];
     const browserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+    const readAtIso = getLocalReadAtMap()[conversationId];
+    const readAtMs = readAtIso ? new Date(readAtIso).getTime() : 0;
 
     remoteMsgs.forEach(rm => {
       const prev = msgMap.get(rm.id);
+      const mergedReactions = {
+        ...(prev?.reactions || {}),
+        ...(rm.reactions || {})
+      };
       const mergedMsg: ChatMessage = prev
         ? {
             ...prev,
             ...rm,
+            reactions: mergedReactions,
             readBy: Array.from(new Set([...(prev.readBy || []), ...(rm.readBy || [])])),
             deliveryStatus:
               rm.deliveryStatus === 'read' || prev.deliveryStatus === 'read'
@@ -136,6 +251,17 @@ export const chatStore = {
                 : rm.deliveryStatus || prev.deliveryStatus || 'sent'
           }
         : rm;
+
+      // Once a recipient has consumed/started a 1x voice message, never re-hydrate playable audio URL
+      if (
+        currentUid &&
+        mergedMsg.senderId !== currentUid &&
+        mergedMsg.mediaType === 'audio' &&
+        (mergedMsg.text || '').trim().startsWith('[ONCE_VOICE]') &&
+        this.isOneTimeVoiceConsumed(mergedMsg.id, currentUid, mergedMsg.reactions)
+      ) {
+        mergedMsg.mediaUrl = undefined;
+      }
 
       // If this client is the recipient and online, upgrade 'sent' -> 'delivered' so sender gets double grey ticks
       if (
@@ -149,6 +275,35 @@ export const chatStore = {
         toMarkDelivered.push(mergedMsg);
       }
 
+      // Detect brand-new incoming message from another user (including ones received while offline/closed)
+      if (
+        !prev &&
+        currentUid &&
+        mergedMsg.senderId !== currentUid &&
+        mergedMsg.senderId !== 'system' &&
+        !mergedMsg.isDeleted &&
+        !mergedMsg.deletedForEveryone &&
+        !mergedMsg.deletedFor?.includes(currentUid) &&
+        !(Array.isArray(mergedMsg.readBy) && mergedMsg.readBy.includes(currentUid)) &&
+        !notifiedMessageIds.has(mergedMsg.id)
+      ) {
+        const msgTimeMs = new Date(mergedMsg.createdAt).getTime();
+        const isAfterRead = !readAtMs || msgTimeMs > readAtMs;
+        let hasPriorHydration = false;
+        try {
+          hasPriorHydration =
+            typeof localStorage !== 'undefined' &&
+            localStorage.getItem(`${NOTIF_HYDRATED_PREFIX}${currentUid}`) === '1';
+        } catch {
+          hasPriorHydration = false;
+        }
+        const isRecentOnFirstLogin = !Number.isNaN(msgTimeMs) && Date.now() - msgTimeMs < 180000;
+        if (isAfterRead && (!suppressHistorical || hasPriorHydration || isRecentOnFirstLogin)) {
+          newlyArrived.push(mergedMsg);
+        }
+        markMessageNotified(mergedMsg.id);
+      }
+
       msgMap.set(rm.id, mergedMsg);
     });
 
@@ -158,6 +313,7 @@ export const chatStore = {
     this.saveMessages(conversationId, sorted);
 
     // Update parent conversation summary & unread count for currentUid
+    let parentConv: Conversation | undefined;
     if (sorted.length > 0 && currentUid) {
       const last = sorted[sorted.length - 1];
       const allConvs = this.getAllConversations();
@@ -182,8 +338,17 @@ export const chatStore = {
         conv.lastMessageAt = last.createdAt;
         conv.unreadCount = conv.isBlocked ? 0 : computeUnreadCountForUser(sorted, currentUid, conversationId);
         allConvs[idx] = conv;
+        parentConv = conv;
         this.saveConversations(allConvs);
       }
+    } else {
+      parentConv = this.getAllConversations().find(c => c.id === conversationId);
+    }
+
+    if (newlyArrived.length > 0 && !parentConv?.isBlocked) {
+      newlyArrived.forEach(msg => {
+        emitIncomingMessage({ message: msg, conversation: parentConv });
+      });
     }
 
     if (toMarkDelivered.length > 0) {
@@ -235,6 +400,8 @@ export const chatStore = {
     if (!isSupabaseConfigured || !supabase || !uid) return;
     if (activeHydratePromise) return activeHydratePromise;
 
+    const isInitialHydration = !initialHydrationDoneUids.has(uid);
+
     activeHydratePromise = (async () => {
       try {
         const remoteConvs = await fetchSupabaseConversations(uid);
@@ -245,13 +412,29 @@ export const chatStore = {
             remoteConvs.map(async rc => {
               const remoteMsgs = await fetchSupabaseMessages(rc.id);
               if (remoteMsgs.length > 0) {
-                this.mergeRemoteMessages(rc.id, remoteMsgs, uid);
+                this.mergeRemoteMessages(rc.id, remoteMsgs, uid, isInitialHydration);
               }
             })
           );
         }
       } catch (err) {
         console.warn('[ChatStore] Supabase hydrate notice:', err);
+      } finally {
+        initialHydrationDoneUids.add(uid);
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(`${NOTIF_HYDRATED_PREFIX}${uid}`, '1');
+          }
+        } catch {
+          // quiet
+        }
+        const creds = getSupabaseCredentials();
+        syncServiceWorkerState({
+          uid,
+          supabaseUrl: creds.url,
+          supabaseAnonKey: creds.anonKey,
+          seenIds: Array.from(notifiedMessageIds).slice(-150)
+        }).catch(() => {});
       }
     })();
 
@@ -297,15 +480,24 @@ export const chatStore = {
               }
               return;
             }
+            const prevSnapshotMap = new Map(
+              this.getAllConversations().map(c => [c.id, c.lastMessageAt || ''])
+            );
             const remoteConvs = await fetchSupabaseConversations(uid);
             if (remoteConvs.length > 0) {
               this.mergeRemoteConversations(remoteConvs, uid);
-              // Pull messages for any conversation that has 0 messages locally
+              // Pull messages for new conversations or any conversation with a newer lastMessageAt
               for (const rc of remoteConvs) {
-                if (this.getMessages(rc.id).length === 0) {
+                const localMsgs = this.getMessages(rc.id);
+                const prevLastAt = prevSnapshotMap.get(rc.id) || '';
+                const remoteLastAt = rc.lastMessageAt || '';
+                const hasNewerTimestamp =
+                  Boolean(remoteLastAt) &&
+                  (!prevLastAt || new Date(remoteLastAt).getTime() > new Date(prevLastAt).getTime());
+                if (localMsgs.length === 0 || hasNewerTimestamp) {
                   const remoteMsgs = await fetchSupabaseMessages(rc.id);
                   if (remoteMsgs.length > 0) {
-                    this.mergeRemoteMessages(rc.id, remoteMsgs, uid);
+                    this.mergeRemoteMessages(rc.id, remoteMsgs, uid, false);
                   }
                 }
               }
@@ -333,7 +525,7 @@ export const chatStore = {
 
             const remoteMsgs = await fetchSupabaseMessages(row.conversation_id);
             if (remoteMsgs.length > 0) {
-              this.mergeRemoteMessages(row.conversation_id, remoteMsgs, uid);
+              this.mergeRemoteMessages(row.conversation_id, remoteMsgs, uid, false);
             }
           })
           .subscribe();
@@ -341,12 +533,37 @@ export const chatStore = {
         // quiet
       }
 
-      // Gentle 4s fallback refresh while browser is visible & online
+      // 4s foreground poll + 12s background poll so minimized/mobile/tablet tabs still receive live alerts
       chatPollTimer = setInterval(() => {
         if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const now = Date.now();
+        if (isHidden) {
+          if (now - lastBackgroundPollMs < 11000) return;
+          lastBackgroundPollMs = now;
+        }
         this.pullRemoteChats(uid).catch(() => {});
       }, 4000);
+
+      if (cleanupWakeListeners) {
+        cleanupWakeListeners();
+        cleanupWakeListeners = null;
+      }
+      if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+        const handleWake = () => {
+          if (document.visibilityState === 'visible' && navigator.onLine) {
+            this.pullRemoteChats(uid).catch(() => {});
+          }
+        };
+        document.addEventListener('visibilitychange', handleWake);
+        window.addEventListener('online', handleWake);
+        window.addEventListener('focus', handleWake);
+        cleanupWakeListeners = () => {
+          document.removeEventListener('visibilitychange', handleWake);
+          window.removeEventListener('online', handleWake);
+          window.removeEventListener('focus', handleWake);
+        };
+      }
     }
   },
 
@@ -413,6 +630,95 @@ export const chatStore = {
     return all.filter(c => Array.isArray(c.participants) && c.participants.includes(forUserId));
   },
 
+  isSelfConversation(conv: Conversation, forUserId?: string): boolean {
+    if (!conv || conv.isGroup) return false;
+    if (conv.id === 'conv_vault') return true;
+    if (forUserId && conv.id === getSelfConversationId(forUserId)) return true;
+    const parts = Array.isArray(conv.participants) ? conv.participants : [];
+    if (parts.length === 0) return false;
+    if (parts.includes('vault_secure')) return true;
+    if (forUserId) {
+      return parts.every(p => p === forUserId);
+    }
+    return parts.length === 1;
+  },
+
+  ensureSelfConversation(profile?: Partial<UserProfile> | null): Conversation | null {
+    const stored = this.getUserProfile();
+    const uid = profile?.uid || stored.uid;
+    if (!uid) return null;
+
+    const selfId = getSelfConversationId(uid);
+    const displayName = (profile?.displayName || stored.displayName || stored.username || 'You').trim() || 'You';
+    const username = (profile?.username || stored.username || 'you').trim() || 'you';
+    const photoURL = profile?.photoURL !== undefined ? profile.photoURL : stored.photoURL || '';
+    const bio = profile?.bio !== undefined ? profile.bio : stored.bio || 'Personal Space · Message Yourself';
+    const privacy = profile?.privacySettings || stored.privacySettings || this.getPrivacySettings();
+    const isOwner = isPermanentOwnerAccount({
+      uid,
+      email: profile?.email || stored.email,
+      isPermanentOwner: profile?.isPermanentOwner ?? stored.isPermanentOwner
+    });
+
+    const allConvs = this.getAllConversations();
+    const existingIdx = allConvs.findIndex(c => c.id === selfId);
+    const nowIso = new Date().toISOString();
+
+    if (existingIdx !== -1) {
+      const existing = allConvs[existingIdx];
+      const updated: Conversation = {
+        ...existing,
+        participants: [uid],
+        participantDetails: {
+          ...(existing.participantDetails || {}),
+          [uid]: {
+            ...(existing.participantDetails?.[uid] || {}),
+            displayName,
+            username,
+            photoURL: photoURL || '',
+            bio: bio || 'Personal Space · Message Yourself',
+            privacy,
+            isPermanentOwner: isOwner
+          }
+        },
+        isGroup: false
+      };
+      allConvs[existingIdx] = updated;
+      localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(allConvs));
+      notifyListeners();
+      return updated;
+    }
+
+    const selfConv: Conversation = {
+      id: selfId,
+      participants: [uid],
+      participantDetails: {
+        [uid]: {
+          displayName,
+          username,
+          photoURL: photoURL || '',
+          bio: bio || 'Personal Space · Message Yourself',
+          privacy,
+          isPermanentOwner: isOwner
+        }
+      },
+      isGroup: false,
+      lastMessageText: 'Personal notes & saved messages (You)',
+      lastMessageSenderId: uid,
+      lastMessageAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      unreadCount: 0
+    };
+
+    allConvs.unshift(selfConv);
+    this.saveConversations(allConvs);
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      upsertSupabaseConversation(selfConv).catch(() => {});
+    }
+    return selfConv;
+  },
+
   saveConversations(conversations: Conversation[]) {
     localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(conversations));
     notifyListeners();
@@ -447,7 +753,8 @@ export const chatStore = {
     text: string,
     mediaUrl?: string,
     mediaType: 'none' | 'image' | 'video' | 'file' | 'audio' = 'none',
-    replyTo?: { id: string; text: string }
+    replyTo?: { id: string; text: string },
+    audioDuration?: number
   ): ChatMessage {
     const messages = this.getMessages(conversationId);
     const nowIso = new Date().toISOString();
@@ -517,6 +824,7 @@ export const chatStore = {
       text,
       mediaUrl,
       mediaType,
+      ...(typeof audioDuration === 'number' && audioDuration > 0 ? { audioDuration } : {}),
       createdAt: nowIso,
       readBy: senderId === 'system' ? [] : [senderId],
       deliveryStatus: initialDeliveryStatus,
@@ -533,13 +841,16 @@ export const chatStore = {
       const isCustomMediaSticker =
         text.trim().startsWith('[PHOTO_STICKER]') ||
         text.trim().startsWith('[VIDEO_STICKER]');
+      const isOnceVoice = text.trim().startsWith('[ONCE_VOICE]');
       targetConv.lastMessageText =
         isCustomMediaSticker
           ? text
           : mediaType === 'image'
           ? '📷 Photo'
           : mediaType === 'audio'
-          ? '🎤 Voice Memo'
+          ? isOnceVoice
+            ? '① 1x Voice Memo'
+            : '🎤 Voice Memo'
           : text;
       targetConv.lastMessageSenderId = senderId;
       targetConv.lastMessageAt = nowIso;
@@ -550,6 +861,7 @@ export const chatStore = {
       if (senderId !== 'system') {
         const myProfile = this.getUserProfile();
         const myPrivacy = this.getPrivacySettings();
+        const isOwner = isPermanentOwnerAccount(myProfile);
         targetConv.participantDetails = {
           ...(targetConv.participantDetails || {}),
           [senderId]: {
@@ -558,7 +870,8 @@ export const chatStore = {
             username: myProfile.username || targetConv.participantDetails?.[senderId]?.username || 'user',
             photoURL: myProfile.photoURL ?? targetConv.participantDetails?.[senderId]?.photoURL ?? '',
             bio: myProfile.bio ?? targetConv.participantDetails?.[senderId]?.bio ?? 'Available on ERROREX',
-            privacy: myPrivacy
+            privacy: myPrivacy,
+            ...(isOwner ? { isPermanentOwner: true } : {})
           }
         };
       }
@@ -566,9 +879,22 @@ export const chatStore = {
       this.saveConversations([...convs]);
 
       if (browserOnline) {
-        // Sequential sync: upsert parent conversation first, then message!
+        // Sequential sync: upsert parent conversation first, then message, then Web Push to recipients!
         upsertSupabaseConversation(targetConv).then(() => {
-          upsertSupabaseMessage(newMsg, targetConv);
+          upsertSupabaseMessage(newMsg, targetConv).then(() => {
+            if (senderId !== 'system' && Array.isArray(targetConv.participants)) {
+              const recipients = targetConv.participants.filter(
+                p => p && p !== senderId && p !== 'vault_secure'
+              );
+              if (recipients.length > 0) {
+                triggerPushNotificationForUsers(recipients, {
+                  alertType: 'message',
+                  conversationId,
+                  tag: `calc-msg-${conversationId}`
+                }).catch(() => {});
+              }
+            }
+          });
         });
       }
     } else if (browserOnline) {
@@ -776,6 +1102,45 @@ export const chatStore = {
       msg.reactions = { ...(msg.reactions || {}), [userId]: emoji };
       this.saveMessages(conversationId, messages);
       upsertSupabaseMessage(msg, targetConv);
+    }
+  },
+
+  markOneTimeVoiceStarted(messageId: string, userId: string) {
+    if (!messageId || !userId) return;
+    markOnceVoiceKeyLocally(ONCE_VOICE_STARTED_KEY, messageId, userId);
+  },
+
+  wasOneTimeVoiceStarted(messageId: string, userId: string): boolean {
+    if (!messageId || !userId) return false;
+    return readOnceVoiceSet(ONCE_VOICE_STARTED_KEY).has(`${messageId}::${userId}`);
+  },
+
+  isOneTimeVoiceConsumed(messageId: string, userId: string, reactions?: Record<string, string>): boolean {
+    if (!messageId || !userId) return false;
+    if (reactions && Boolean(reactions[`__once_${userId}`])) {
+      return true;
+    }
+    return readConsumedOnceVoiceSet().has(`${messageId}::${userId}`);
+  },
+
+  consumeOneTimeVoice(conversationId: string, messageId: string, userId: string) {
+    if (!conversationId || !messageId || !userId) return;
+    markOnceVoiceConsumedLocally(messageId, userId);
+
+    const messages = this.getMessages(conversationId);
+    const msg = messages.find(m => m.id === messageId);
+    const targetConv = this.getAllConversations().find(c => c.id === conversationId);
+    if (msg) {
+      msg.reactions = {
+        ...(msg.reactions || {}),
+        [`__once_${userId}`]: new Date().toISOString()
+      };
+      // Permanently clear playable audio blob from recipient's local store once listened
+      if (msg.senderId !== userId) {
+        msg.mediaUrl = undefined;
+      }
+      this.saveMessages(conversationId, messages);
+      upsertSupabaseMessage(msg, targetConv).catch(() => {});
     }
   },
 
@@ -1083,9 +1448,19 @@ export const chatStore = {
 
   saveUserProfile(profileUpdates: Partial<UserProfile>): UserProfile {
     const current = this.getUserProfile();
+    const isOwner = isPermanentOwnerAccount({
+      uid: profileUpdates.uid !== undefined ? profileUpdates.uid : current.uid,
+      email: profileUpdates.email !== undefined ? profileUpdates.email : current.email,
+      isPermanentOwner:
+        profileUpdates.isPermanentOwner !== undefined
+          ? profileUpdates.isPermanentOwner
+          : current.isPermanentOwner
+    });
     const updated: UserProfile = {
       ...current,
       uid: profileUpdates.uid !== undefined ? profileUpdates.uid : current.uid,
+      email: profileUpdates.email !== undefined ? profileUpdates.email : current.email,
+      isPermanentOwner: isOwner,
       displayName: profileUpdates.displayName !== undefined ? profileUpdates.displayName : current.displayName,
       bio: profileUpdates.bio !== undefined ? profileUpdates.bio : current.bio,
       photoURL: profileUpdates.photoURL !== undefined ? profileUpdates.photoURL : current.photoURL,
@@ -1109,7 +1484,8 @@ export const chatStore = {
               username: updated.username,
               photoURL: updated.photoURL || '',
               bio: updated.bio || '',
-              privacy: updated.privacySettings || this.getPrivacySettings()
+              privacy: updated.privacySettings || this.getPrivacySettings(),
+              isPermanentOwner: isOwner
             }
           };
           convsDirty = true;
@@ -1118,6 +1494,7 @@ export const chatStore = {
       if (convsDirty) {
         localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(allConvs));
       }
+      this.ensureSelfConversation(updated);
     }
 
     notifyListeners();

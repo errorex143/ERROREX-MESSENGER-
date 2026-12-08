@@ -17,17 +17,30 @@ import {
   query,
   where,
   onSnapshot,
-  getDocs,
-  addDoc,
-  updateDoc,
-  doc
+  getDocs
 } from '../../lib/firebase';
 import { isSupabaseConfigured, initSupabaseRuntime } from '../../lib/supabase';
 import { fetchSupabaseUserProfiles, isLegacyTestAccount } from '../../lib/supabaseSync';
 import { getCollectionData } from '../../lib/standaloneApi';
+import { sendFriendRequestOnce, acceptFriendRequestComplete } from '../../lib/socialActions';
 import { FriendRequest, Friendship } from '../../types';
 import { CrownLogo } from '../common/CrownLogo';
 import { formatChatPreviewText } from '../common/CustomStickers';
+import { NotificationToastOverlay } from '../common/NotificationToastOverlay';
+import { NotificationSettingsCard } from '../common/NotificationSettingsCard';
+import { OwnerBadge } from '../common/OwnerBadge';
+import { canViewProfilePhoto, isPermanentOwnerAccount } from '../../lib/privacyUtils';
+import {
+  IncomingToastAlert,
+  BrowserPermissionState,
+  getBrowserNotificationPermission,
+  requestBrowserNotificationPermission,
+  subscribeBrowserToWebPush,
+  playMessageNotificationChime,
+  triggerDeviceVibration,
+  dispatchSystemNotification,
+  getNotificationPrefs
+} from '../../lib/notifications';
 import { MessageSquare, X, UserPlus, AtSign, Users, Lock, Clock, Check, Bell } from 'lucide-react';
 
 export const MessengerDashboard: React.FC = () => {
@@ -64,6 +77,106 @@ export const MessengerDashboard: React.FC = () => {
   // Settings function modal state (from sidebar Settings button)
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
 
+  // Live toast notifications & cross-device OS permission prompt state
+  const [toastAlerts, setToastAlerts] = useState<IncomingToastAlert[]>([]);
+  const [notifPermission, setNotifPermission] = useState<BrowserPermissionState>(() =>
+    getBrowserNotificationPermission()
+  );
+  const [notifPromptDismissed, setNotifPromptDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('errorex_notif_prompt_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const activeConversationIdRef = useRef(activeConversationId);
+  activeConversationIdRef.current = activeConversationId;
+  const seenPendingReqIdsRef = useRef<Set<string> | null>(null);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  const dismissToastAlert = (id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToastAlerts(prev => prev.filter(a => a.id !== id));
+  };
+
+  const pushToastAlert = (alert: IncomingToastAlert) => {
+    setToastAlerts(prev => {
+      const filtered = prev.filter(a => a.id !== alert.id);
+      return [alert, ...filtered].slice(0, 3);
+    });
+    const existing = toastTimersRef.current.get(alert.id);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      toastTimersRef.current.delete(alert.id);
+      setToastAlerts(prev => prev.filter(a => a.id !== alert.id));
+    }, 6500);
+    toastTimersRef.current.set(alert.id, timer);
+  };
+
+  useEffect(() => {
+    return () => {
+      toastTimersRef.current.forEach(t => clearTimeout(t));
+      toastTimersRef.current.clear();
+    };
+  }, []);
+
+  // Sync browser notification permission & Web Push subscription when window regains focus
+  useEffect(() => {
+    const syncPerm = () => {
+      const p = getBrowserNotificationPermission();
+      setNotifPermission(p);
+      if (p === 'granted' && currentUserId) {
+        subscribeBrowserToWebPush(currentUserId).catch(() => {});
+      }
+    };
+    syncPerm();
+    window.addEventListener('focus', syncPerm);
+    document.addEventListener('visibilitychange', syncPerm);
+    return () => {
+      window.removeEventListener('focus', syncPerm);
+      document.removeEventListener('visibilitychange', syncPerm);
+    };
+  }, [currentUserId]);
+
+  // Open specific conversation if user tapped a system notification
+  useEffect(() => {
+    const openFromNotification = (convId: string) => {
+      if (!convId) return;
+      chatStore.markAsRead(convId, currentUserId);
+      setActiveConversationId(convId);
+      setActiveTab('chats');
+    };
+
+    try {
+      const pendingConv = localStorage.getItem('errorex_pending_open_conv');
+      if (pendingConv) {
+        localStorage.removeItem('errorex_pending_open_conv');
+        openFromNotification(pendingConv);
+      }
+    } catch {
+      // quiet
+    }
+
+    const handleCustomOpen = (e: Event) => {
+      const detail = (e as CustomEvent<{ conversationId?: string; alertType?: string }>).detail;
+      if (detail?.alertType === 'friend_request') {
+        setActiveTab('requests');
+      } else if (detail?.conversationId) {
+        openFromNotification(detail.conversationId);
+      }
+    };
+
+    window.addEventListener('errorex-open-conversation', handleCustomOpen);
+    return () => window.removeEventListener('errorex-open-conversation', handleCustomOpen);
+  }, [currentUserId]);
+
   // 1. Subscribe to chatStore updates for currentUserId (private isolation)
   useEffect(() => {
     const updateFromStore = () => {
@@ -76,12 +189,33 @@ export const MessengerDashboard: React.FC = () => {
     return () => unsub();
   }, [currentUserId]);
 
-  // Reset active conversation when user changes or logs out (private isolation)
+  // Ensure personal (You) self-chat exists for the active account
+  useEffect(() => {
+    const activeProfile = userProfile || chatStore.getUserProfile();
+    if (currentUserId && activeProfile) {
+      chatStore.ensureSelfConversation({
+        ...activeProfile,
+        uid: currentUserId,
+        displayName: currentUserName || activeProfile.displayName || 'User'
+      });
+    }
+  }, [
+    currentUserId,
+    currentUserName,
+    userProfile?.displayName,
+    userProfile?.username,
+    userProfile?.photoURL,
+    userProfile?.bio,
+    userProfile?.isPermanentOwner
+  ]);
+
+  // Reset active conversation & seen requests when user changes
   useEffect(() => {
     setActiveConversationId(null);
+    seenPendingReqIdsRef.current = null;
   }, [currentUserId]);
 
-  // 2. Listen for pending incoming friend requests from Firestore (graceful)
+  // 2. Listen for pending incoming friend requests & fire complete alerts on new arrivals
   useEffect(() => {
     if (!currentUserId) return;
     try {
@@ -92,6 +226,46 @@ export const MessengerDashboard: React.FC = () => {
       );
       const unsub = onSnapshot(q, snap => {
         setPendingRequestsCount(snap.size);
+
+        const incomingIds = new Set<string>();
+        const newReqs: FriendRequest[] = [];
+        snap.forEach((d: any) => {
+          const req = { id: d.id, ...(d.data() as Omit<FriendRequest, 'id'>) } as FriendRequest;
+          incomingIds.add(req.id);
+          if (seenPendingReqIdsRef.current && !seenPendingReqIdsRef.current.has(req.id)) {
+            newReqs.push(req);
+          }
+        });
+
+        if (seenPendingReqIdsRef.current === null) {
+          seenPendingReqIdsRef.current = incomingIds;
+          return;
+        }
+        seenPendingReqIdsRef.current = incomingIds;
+
+        newReqs.forEach(req => {
+          playMessageNotificationChime();
+          triggerDeviceVibration();
+          const senderName = req.senderName || 'New Member';
+          const senderUsername = req.senderUsername || 'member';
+          pushToastAlert({
+            id: `req_${req.id}`,
+            type: 'friend_request',
+            senderName,
+            senderUsername,
+            senderPhoto: req.senderPhoto || null,
+            previewText: `${senderName} (@${senderUsername}) sent you a friend request`,
+            createdAt: req.createdAt || new Date().toISOString()
+          });
+          dispatchSystemNotification({
+            title: `Friend Request · ${senderName}`,
+            body: `@${senderUsername} wants to connect with you on ERROREX`,
+            icon: req.senderPhoto || null,
+            tag: `errorex-req-${req.id}`,
+            type: 'friend_request',
+            onClickFallback: () => setActiveTab('requests')
+          });
+        });
       });
       return () => unsub();
     } catch (e) {
@@ -138,7 +312,14 @@ export const MessengerDashboard: React.FC = () => {
             }
           }
 
-          setFriends(Array.from(profileMap.values()));
+          const sortedFriends = Array.from(profileMap.values()).sort((a, b) => {
+            const aOwner = isPermanentOwnerAccount(a);
+            const bOwner = isPermanentOwnerAccount(b);
+            if (aOwner && !bOwner) return -1;
+            if (!aOwner && bOwner) return 1;
+            return (a.displayName || '').localeCompare(b.displayName || '');
+          });
+          setFriends(sortedFriends);
         } else {
           setFriends([]);
         }
@@ -343,15 +524,19 @@ export const MessengerDashboard: React.FC = () => {
 
   const handleSendRequestFromModal = async (targetMember: UserProfile) => {
     try {
-      await addDoc(collection(db, 'friendRequests'), {
+      const res = await sendFriendRequestOnce({
         senderId: currentUserId,
         senderName: currentUserName,
         senderUsername: userProfile?.username || storedProfile.username || 'member',
         senderPhoto: userProfile?.photoURL || storedProfile.photoURL || '',
-        receiverId: targetMember.uid,
-        status: 'pending',
-        createdAt: new Date().toISOString()
+        receiverUser: targetMember
       });
+      if (res.outcome === 'auto_accepted' || res.outcome === 'already_friends') {
+        await handleStartChatWithUser(targetMember);
+        setNewChatNameInput('');
+        setNewChatUsernameInput('');
+        return;
+      }
       setNewChatGateInfo({
         message: `Friend request sent to ${targetMember.displayName}! Messaging unlocks once they accept.`,
         targetMember,
@@ -364,13 +549,18 @@ export const MessengerDashboard: React.FC = () => {
 
   const handleAcceptRequestFromModal = async (reqId: string, targetMember: UserProfile) => {
     try {
-      await updateDoc(doc(db, 'friendRequests', reqId), { status: 'accepted' });
-      await addDoc(collection(db, 'friendships'), {
-        user1Id: targetMember.uid,
-        user2Id: currentUserId,
-        users: [targetMember.uid, currentUserId],
+      const allReqs = getCollectionData<FriendRequest>('friendRequests');
+      const matchedReq = allReqs.find(r => r.id === reqId) || {
+        id: reqId,
+        senderId: targetMember.uid,
+        senderName: targetMember.displayName,
+        senderUsername: targetMember.username,
+        senderPhoto: targetMember.photoURL || '',
+        receiverId: currentUserId,
+        status: 'pending' as const,
         createdAt: new Date().toISOString()
-      });
+      };
+      await acceptFriendRequestComplete(matchedReq, currentUserId, targetMember);
       await handleStartChatWithUser(targetMember);
       setNewChatNameInput('');
       setNewChatUsernameInput('');
@@ -389,69 +579,152 @@ export const MessengerDashboard: React.FC = () => {
   );
   const unreadConversations = conversations.filter(c => (c.unreadCount || 0) > 0);
   const totalAlertsCount = unreadTotal + pendingRequestsCount;
-  const prevUnmutedUnreadRef = useRef<number | null>(null);
 
-  // Sync browser tab title with live unread count
+  // Sync browser tab title with live alert count (stealth Calculator disguise when tab is hidden)
   useEffect(() => {
-    const baseTitle = 'ERROREX';
-    document.title = unreadTotal > 0 ? `(${unreadTotal}) ${baseTitle}` : baseTitle;
-    return () => {
-      document.title = baseTitle;
-    };
-  }, [unreadTotal]);
-
-  // Subtle chime when new unread messages arrive in non-muted chats
-  useEffect(() => {
-    if (prevUnmutedUnreadRef.current === null) {
-      prevUnmutedUnreadRef.current = unmutedUnreadTotal;
-      return;
-    }
-    if (unmutedUnreadTotal > prevUnmutedUnreadRef.current) {
-      try {
-        const AudioCtx =
-          window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          const ctx = new AudioCtx();
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(740, ctx.currentTime);
-          osc.frequency.exponentialRampToValueAtTime(980, ctx.currentTime + 0.09);
-          gain.gain.setValueAtTime(0.05, ctx.currentTime);
-          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start();
-          osc.stop(ctx.currentTime + 0.19);
-        }
-      } catch {
-        // Ignore audio autoplay restriction when user hasn't interacted yet
+    const syncTitle = () => {
+      const prefs = getNotificationPrefs();
+      const isHidden = typeof document !== 'undefined' && document.hidden;
+      if (isHidden && prefs.stealthCalculatorMode) {
+        document.title = 'Calculator';
+        return;
       }
-    }
-    prevUnmutedUnreadRef.current = unmutedUnreadTotal;
-  }, [unmutedUnreadTotal]);
+      const baseTitle = 'ERROREX';
+      document.title = totalAlertsCount > 0 ? `(${totalAlertsCount}) ${baseTitle}` : baseTitle;
+    };
+    syncTitle();
+    document.addEventListener('visibilitychange', syncTitle);
+    return () => {
+      document.removeEventListener('visibilitychange', syncTitle);
+      document.title = 'ERROREX';
+    };
+  }, [totalAlertsCount]);
+
+  // Complete Real-Time Incoming Message Notification Engine (Mobile, Tablet & Laptop)
+  useEffect(() => {
+    if (!currentUserId) return;
+
+    const unsubIncoming = chatStore.subscribeIncomingMessages(({ message, conversation }) => {
+      if (!conversation || conversation.isMuted || conversation.isBlocked) return;
+
+      const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const isFocused = typeof document !== 'undefined' && document.hasFocus();
+      const isActivelyReadingThisChat =
+        activeTabRef.current === 'chats' &&
+        activeConversationIdRef.current === message.conversationId &&
+        !isHidden &&
+        isFocused;
+
+      if (isActivelyReadingThisChat) {
+        return;
+      }
+
+      const prefs = getNotificationPrefs();
+      const profiles = getCollectionData<UserProfile>('userProfiles');
+      const savedContacts = chatStore.getContacts();
+      const friendships = getCollectionData<Friendship>('friendships');
+      const senderProfile = profiles.find(p => p.uid === message.senderId);
+      const senderDetail = conversation.participantDetails?.[message.senderId];
+      const senderUsername = senderProfile?.username || senderDetail?.username || '';
+      const contactMatch = savedContacts.find(
+        c =>
+          c.id === message.senderId ||
+          (senderUsername && c.username.toLowerCase() === senderUsername.toLowerCase())
+      );
+
+      const senderName =
+        senderProfile?.displayName ||
+        contactMatch?.name ||
+        senderDetail?.displayName ||
+        message.senderName ||
+        'Private Contact';
+
+      const allowPhoto = canViewProfilePhoto(
+        currentUserId,
+        message.senderId,
+        senderUsername,
+        senderProfile,
+        senderDetail,
+        savedContacts,
+        friendships
+      );
+      const rawPhoto = senderProfile?.photoURL || contactMatch?.photoURL || senderDetail?.photoURL || null;
+      const visiblePhoto = allowPhoto ? rawPhoto : null;
+
+      const previewText =
+        message.mediaType === 'image' && !message.text?.startsWith('[PHOTO_STICKER]')
+          ? '📷 Sent a photo'
+          : message.mediaType === 'video' && !message.text?.startsWith('[VIDEO_STICKER]')
+          ? '🎥 Sent a video'
+          : message.mediaType === 'audio'
+          ? message.text?.startsWith('[ONCE_VOICE]')
+            ? '① 1x Voice Memo'
+            : '🎤 Voice Memo'
+          : message.mediaType === 'file'
+          ? '📎 Sent an attachment'
+          : formatChatPreviewText(message.text);
+
+      playMessageNotificationChime();
+      triggerDeviceVibration();
+
+      // Always display complete floating toast when user is inside Messenger on any screen/other chat
+      pushToastAlert({
+        id: `msg_${message.id}`,
+        type: 'message',
+        conversationId: message.conversationId,
+        senderName,
+        senderUsername,
+        senderPhoto: visiblePhoto,
+        previewText: prefs.showMessagePreview ? previewText : 'New encrypted message received',
+        createdAt: message.createdAt,
+        isGroup: conversation.isGroup,
+        groupName: conversation.groupName
+      });
+
+      // Dispatch OS / Browser System Notification for Mobile, Tablet & Laptop
+      const sysTitle = conversation.isGroup
+        ? `${conversation.groupName || 'Group'} · ${senderName}`
+        : senderName;
+
+      dispatchSystemNotification({
+        title: sysTitle,
+        body: prefs.showMessagePreview ? previewText : 'You received a new encrypted message.',
+        icon: visiblePhoto,
+        tag: `errorex-msg-${message.conversationId}`,
+        conversationId: message.conversationId,
+        type: 'message',
+        onClickFallback: () => {
+          chatStore.markAsRead(message.conversationId, currentUserId);
+          setActiveConversationId(message.conversationId);
+          setActiveTab('chats');
+        }
+      });
+    });
+
+    return () => unsubIncoming();
+  }, [currentUserId]);
 
   return (
     <div className="h-[100dvh] w-full flex flex-col bg-[var(--bg-page)] text-[var(--text-main)] overflow-hidden relative font-sans transition-colors">
       {/* Top Header: Hidden on mobile when inside an active full-screen chat so ChatWindow header gets maximum height */}
       <header
-        className={`w-full h-13 border-b border-[var(--accent-border)] bg-[var(--bg-sidebar)]/95 backdrop-blur-md items-center justify-between px-3.5 sm:px-6 shrink-0 z-30 shadow-sm select-none ${
+        className={`w-full h-11 sm:h-13 border-b border-[var(--accent-border)] bg-[var(--bg-sidebar)]/95 backdrop-blur-md items-center justify-between px-2.5 sm:px-6 shrink-0 z-30 shadow-sm select-none ${
           isMobileFullScreenChat ? 'hidden md:flex' : 'flex'
         }`}
       >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <CrownLogo size="md" showWordmark={true} />
+        <div className="flex items-center gap-2 min-w-0">
+          <CrownLogo size="sm" showWordmark={true} className="sm:scale-105 origin-left" />
           <span className="hidden sm:inline text-xs text-[var(--text-muted)] truncate">
             · Private Messenger
           </span>
         </div>
 
         {/* Desktop & Mobile Header Quick Controls + Unread Notification Bell */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setActiveTab('notifications')}
-            className={`relative min-w-[40px] min-h-[40px] px-2.5 rounded-xl border flex items-center justify-center gap-1.5 cursor-pointer active:scale-95 transition-all ${
+            className={`relative w-8 h-8 sm:min-w-[40px] sm:min-h-[40px] sm:px-2.5 rounded-xl border flex items-center justify-center gap-1 cursor-pointer active:scale-95 transition-all ${
               activeTab === 'notifications' || totalAlertsCount > 0
                 ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)]/60 text-[var(--accent-primary)]'
                 : 'bg-[var(--bg-card)] border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--accent-primary)]'
@@ -459,39 +732,22 @@ export const MessengerDashboard: React.FC = () => {
             title="Message & Friend Notifications"
             aria-label={`Notifications (${totalAlertsCount} unread)`}
           >
-            <Bell className="w-4 h-4 shrink-0" />
+            <Bell className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             {totalAlertsCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[10px] font-mono tabular-nums font-bold leading-none">
+              <span className="px-1 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[9px] sm:text-[10px] font-mono tabular-nums font-bold leading-none">
                 {totalAlertsCount > 99 ? '99+' : totalAlertsCount}
               </span>
             )}
           </button>
 
-          <div className="flex md:hidden items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setActiveTab('profile')}
-              className="w-10 h-10 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[var(--accent-primary)] flex items-center justify-center overflow-hidden cursor-pointer active:scale-95 transition-transform"
-              title="Profile"
-              aria-label="Open Profile"
-            >
-              {userProfile?.photoURL ? (
-                <img
-                  src={userProfile.photoURL}
-                  alt={userProfile.displayName}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <Users className="w-4 h-4" />
-              )}
-            </button>
+          <div className="flex md:hidden items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={lockMessenger}
-              className="min-h-[40px] py-2 px-3 rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] text-xs font-semibold text-[var(--accent-primary)] flex items-center gap-1.5 cursor-pointer active:scale-95 transition-transform whitespace-nowrap"
+              className="h-8 py-1 px-2.5 rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] text-[11px] font-semibold text-[var(--accent-primary)] flex items-center gap-1 cursor-pointer active:scale-95 transition-transform whitespace-nowrap"
               title="Lock to Calculator"
             >
-              <Lock className="w-3.5 h-3.5 shrink-0" />
+              <Lock className="w-3 h-3 shrink-0" />
               <span>Lock</span>
             </button>
           </div>
@@ -513,6 +769,52 @@ export const MessengerDashboard: React.FC = () => {
 
         {/* Content Container */}
         <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+        {notifPermission === 'default' && !notifPromptDismissed && !isMobileFullScreenChat && (
+          <div className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 bg-[var(--accent-surface)] border-b border-[var(--accent-border)] flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+              <Bell className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+              <span className="text-[10.5px] sm:text-xs font-medium text-[var(--text-main)] truncate">
+                Enable alerts for Mobile, Tablet &amp; Laptop notifications.
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0 ml-auto">
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await requestBrowserNotificationPermission(currentUserId);
+                  setNotifPermission(res);
+                  if (res === 'granted') {
+                    playMessageNotificationChime();
+                    triggerDeviceVibration();
+                    dispatchSystemNotification({
+                      title: 'Calculator',
+                      body: 'Calculation ready · 1',
+                      tag: 'errorex-welcome-notif'
+                    });
+                  }
+                }}
+                className="min-h-[28px] sm:min-h-[34px] px-2.5 sm:px-3 py-1 rounded-lg gold-button-accent text-black font-bold text-[10px] sm:text-[11px] cursor-pointer whitespace-nowrap"
+              >
+                Enable Alerts
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNotifPromptDismissed(true);
+                  try {
+                    localStorage.setItem('errorex_notif_prompt_dismissed', '1');
+                  } catch {
+                    // quiet
+                  }
+                }}
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer"
+                aria-label="Dismiss notification prompt"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
         {friendGateNotice && (
           <div className="px-3.5 py-2.5 bg-amber-500/10 border-b border-amber-500/30 flex items-center justify-between gap-2 text-xs text-amber-600 dark:text-amber-300 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
@@ -639,11 +941,11 @@ export const MessengerDashboard: React.FC = () => {
 
         {/* Notifications View */}
         {activeTab === 'notifications' && (
-          <div className="flex-1 h-full p-4 sm:p-6 bg-[var(--bg-window)] overflow-y-auto">
-            <div className="max-w-lg mx-auto space-y-4">
-              <div className="flex items-center justify-between gap-3">
-                <h1 className="text-lg font-display font-bold gold-gradient-text flex items-center gap-2">
-                  <Bell className="w-5 h-5 text-[var(--accent-primary)]" />
+          <div className="flex-1 h-full p-2.5 sm:p-6 pb-20 sm:pb-6 bg-[var(--bg-window)] overflow-y-auto">
+            <div className="max-w-lg mx-auto space-y-3 sm:space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h1 className="text-sm sm:text-lg font-display font-bold gold-gradient-text flex items-center gap-1.5 sm:gap-2">
+                  <Bell className="w-4 h-4 sm:w-5 sm:h-5 text-[var(--accent-primary)]" />
                   <span>Alerts & Unread Messages</span>
                 </h1>
                 {unreadConversations.length > 0 && (
@@ -658,6 +960,20 @@ export const MessengerDashboard: React.FC = () => {
                   </button>
                 )}
               </div>
+
+              <NotificationSettingsCard
+                compact
+                onTestToast={() =>
+                  pushToastAlert({
+                    id: `test_${Date.now()}`,
+                    type: 'message',
+                    senderName: 'ERROREX Alerts',
+                    senderUsername: 'system',
+                    previewText: 'Sample message notification — alerts work on Mobile, Tablet & Laptop!',
+                    createdAt: new Date().toISOString()
+                  })
+                }
+              />
 
               <div className="space-y-2.5">
                 {pendingRequestsCount > 0 && (
@@ -887,53 +1203,115 @@ export const MessengerDashboard: React.FC = () => {
                 <span className="text-[10px] font-mono text-[var(--accent-primary)]">{friends.length} friends</span>
               </p>
               <div className="max-h-48 overflow-y-auto space-y-1.5 scrollbar-none">
-                {friends.length === 0 ? (
-                  <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-center space-y-2">
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      No accepted friends yet. Send a friend request in Find Members and wait for approval before messaging.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsNewChatModalOpen(false);
-                        setNewChatGateInfo(null);
-                        setActiveTab('directory');
-                      }}
-                      className="px-3 py-1.5 rounded-lg gold-button-accent text-black font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" />
-                      <span>Find Members</span>
-                    </button>
-                  </div>
-                ) : (
-                  friends.map(f => (
-                    <button
-                      key={f.uid}
-                      type="button"
-                      onClick={() => handleStartChatWithUser(f)}
-                      className="w-full p-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-left flex items-center justify-between transition-colors group cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-8 h-8 rounded-full bg-[var(--accent-surface)] text-[var(--accent-primary)] flex items-center justify-center font-bold text-xs shrink-0 overflow-hidden">
-                          {f.photoURL ? (
-                            <img src={f.photoURL} alt={f.displayName} className="w-full h-full object-cover" />
-                          ) : (
-                            f.displayName.slice(0, 1).toUpperCase()
-                          )}
+                {(() => {
+                  const directoryProfiles = getCollectionData<UserProfile>('userProfiles');
+                  const pinnedOwnerProfile = directoryProfiles.find(
+                    p =>
+                      p.uid !== currentUserId &&
+                      isPermanentOwnerAccount(p) &&
+                      !friends.some(f => f.uid === p.uid)
+                  );
+                  return (
+                    <>
+                      {pinnedOwnerProfile && (
+                        <button
+                          key={`owner_${pinnedOwnerProfile.uid}`}
+                          type="button"
+                          onClick={() => handleStartChatWithUser(pinnedOwnerProfile)}
+                          className="w-full p-2.5 rounded-xl bg-[var(--accent-surface)]/45 border border-[var(--accent-primary)]/70 hover:border-[var(--accent-primary)] text-left flex items-center justify-between transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-8 h-8 rounded-full bg-[var(--accent-surface)] text-[var(--accent-primary)] flex items-center justify-center font-bold text-xs shrink-0 overflow-hidden">
+                              {pinnedOwnerProfile.photoURL ? (
+                                <img
+                                  src={pinnedOwnerProfile.photoURL}
+                                  alt={pinnedOwnerProfile.displayName}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                (pinnedOwnerProfile.displayName || 'E').slice(0, 1).toUpperCase()
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1 min-w-0">
+                                <p className="text-xs font-bold text-[var(--text-main)] truncate">
+                                  {pinnedOwnerProfile.displayName}
+                                </p>
+                                <OwnerBadge compact />
+                              </div>
+                              <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
+                                @{pinnedOwnerProfile.username} • Tap to send request
+                              </p>
+                            </div>
+                          </div>
+                          <UserPlus className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                        </button>
+                      )}
+                      {friends.length === 0 ? (
+                        <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-center space-y-2">
+                          <p className="text-[11px] text-[var(--text-muted)]">
+                            No accepted friends yet. Send a friend request in Find Members and wait for approval before messaging.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsNewChatModalOpen(false);
+                              setNewChatGateInfo(null);
+                              setActiveTab('directory');
+                            }}
+                            className="px-3 py-1.5 rounded-lg gold-button-accent text-black font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            <span>Find Members</span>
+                          </button>
                         </div>
-                        <div className="min-w-0">
-                          <p className="text-xs font-bold text-[var(--text-main)] truncate">{f.displayName}</p>
-                          <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">@{f.username}</p>
-                        </div>
-                      </div>
-                      <MessageSquare className="w-4 h-4 text-neutral-400 group-hover:text-[var(--accent-primary)] shrink-0 transition-colors" />
-                    </button>
-                  ))
-                )}
+                      ) : (
+                        friends.map(f => {
+                          const isOwnerFriend = isPermanentOwnerAccount(f);
+                          return (
+                            <button
+                              key={f.uid}
+                              type="button"
+                              onClick={() => handleStartChatWithUser(f)}
+                              className={`w-full p-2.5 rounded-xl border hover:border-[var(--accent-primary)] text-left flex items-center justify-between transition-colors group cursor-pointer ${
+                                isOwnerFriend
+                                  ? 'bg-[var(--accent-surface)]/45 border-[var(--accent-primary)]/70'
+                                  : 'bg-[var(--bg-card)] border-[var(--accent-border)]'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="w-8 h-8 rounded-full bg-[var(--accent-surface)] text-[var(--accent-primary)] flex items-center justify-center font-bold text-xs shrink-0 overflow-hidden">
+                                  {f.photoURL ? (
+                                    <img src={f.photoURL} alt={f.displayName} className="w-full h-full object-cover" />
+                                  ) : (
+                                    f.displayName.slice(0, 1).toUpperCase()
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    <p className="text-xs font-bold text-[var(--text-main)] truncate">{f.displayName}</p>
+                                    {isOwnerFriend && <OwnerBadge compact />}
+                                  </div>
+                                  <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">@{f.username}</p>
+                                </div>
+                              </div>
+                              <MessageSquare className="w-4 h-4 text-neutral-400 group-hover:text-[var(--accent-primary)] shrink-0 transition-colors" />
+                            </button>
+                          );
+                        })
+                      )}
+                    </>
+                  );
+                })()}
 
                 {contacts
                   .filter(c => !isUserAcceptedFriend(undefined, c.username))
-                  .map(c => (
+                  .map(c => {
+                    const matched = getCollectionData<UserProfile>('userProfiles').find(
+                      p => p.uid === c.id || (c.username && p.username?.toLowerCase() === c.username.toLowerCase())
+                    );
+                    const isOwnerContact = isPermanentOwnerAccount(matched);
+                    return (
                     <button
                       key={c.id}
                       type="button"
@@ -956,7 +1334,10 @@ export const MessengerDashboard: React.FC = () => {
                           )}
                         </div>
                         <div className="min-w-0">
-                          <p className="text-xs font-bold text-[var(--text-main)] truncate">{c.name}</p>
+                          <div className="flex items-center gap-1 min-w-0">
+                            <p className="text-xs font-bold text-[var(--text-main)] truncate">{c.name}</p>
+                            {isOwnerContact && <OwnerBadge compact />}
+                          </div>
                           <p className="text-[10px] font-mono text-[var(--text-muted)] truncate">
                             @{c.username} • Request required
                           </p>
@@ -964,7 +1345,8 @@ export const MessengerDashboard: React.FC = () => {
                       </div>
                       <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                     </button>
-                  ))}
+                    );
+                  })}
               </div>
             </div>
           </div>
@@ -975,6 +1357,22 @@ export const MessengerDashboard: React.FC = () => {
       <SettingsModal
         isOpen={isSettingsModalOpen}
         onClose={() => setIsSettingsModalOpen(false)}
+      />
+
+      {/* Live Complete Notification Toast Overlay (Mobile, Tablet & Laptop) */}
+      <NotificationToastOverlay
+        alerts={toastAlerts}
+        onDismissAlert={dismissToastAlert}
+        onOpenAlert={alert => {
+          dismissToastAlert(alert.id);
+          if (alert.type === 'friend_request') {
+            setActiveTab('requests');
+          } else if (alert.conversationId) {
+            chatStore.markAsRead(alert.conversationId, currentUserId);
+            setActiveConversationId(alert.conversationId);
+            setActiveTab('chats');
+          }
+        }}
       />
     </div>
   );

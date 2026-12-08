@@ -1,6 +1,81 @@
 import { ContactItem, Friendship, PrivacySettings, UserProfile } from '../types';
 import { getCollectionData } from './standaloneApi';
 
+export const PERMANENT_ERROREX_EMAIL = 'onicfranchise1434@gmail.com';
+
+export function isPermanentProtectedEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === PERMANENT_ERROREX_EMAIL;
+}
+
+export function isPermanentOwnerAccount(
+  target?: { uid?: string; email?: string | null; isPermanentOwner?: boolean } | null
+): boolean {
+  if (!target) return false;
+  if (target.isPermanentOwner === true) return true;
+  if (isPermanentProtectedEmail(target.email)) return true;
+  try {
+    if (
+      typeof localStorage !== 'undefined' &&
+      target.uid &&
+      localStorage.getItem('errorex_permanent_owner_uid') === target.uid
+    ) {
+      return true;
+    }
+  } catch {
+    // quiet
+  }
+  return false;
+}
+
+export function isPermanentOwnerViewer(
+  viewerUid?: string,
+  viewerEmail?: string | null
+): boolean {
+  if (isPermanentProtectedEmail(viewerEmail)) return true;
+  if (!viewerUid) return false;
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (localStorage.getItem('errorex_permanent_owner_uid') === viewerUid) {
+        return true;
+      }
+      const rawActive = localStorage.getItem('errorex_standalone_user');
+      if (rawActive) {
+        const parsed = JSON.parse(rawActive);
+        if (parsed?.uid === viewerUid && isPermanentProtectedEmail(parsed?.email)) {
+          return true;
+        }
+      }
+      const rawReg = localStorage.getItem('errorex_registered_users');
+      if (rawReg) {
+        const regList: any[] = JSON.parse(rawReg);
+        if (
+          Array.isArray(regList) &&
+          regList.some(u => u?.uid === viewerUid && isPermanentProtectedEmail(u?.email))
+        ) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // quiet
+  }
+
+  const profiles = getCollectionData<UserProfile>('userProfiles');
+  return profiles.some(
+    p =>
+      (p.uid === viewerUid || (p as any).id === viewerUid) &&
+      (isPermanentProtectedEmail(p.email) || p.isPermanentOwner === true)
+  );
+}
+
+export function isPermanentLastSeenViewer(
+  viewerUid?: string,
+  viewerEmail?: string | null
+): boolean {
+  return isPermanentOwnerViewer(viewerUid, viewerEmail);
+}
+
 export const DEFAULT_PRIVACY_SETTINGS: PrivacySettings = {
   profilePhoto: 'everyone',
   bio: 'everyone',
@@ -100,6 +175,10 @@ export function canViewProfilePhoto(
   savedContacts?: ContactItem[],
   friendships?: Friendship[]
 ): boolean {
+  // Permanent ERROREX Owner account sees every user's DP regardless of privacy settings
+  if (isPermanentOwnerViewer(viewerUid)) {
+    return true;
+  }
   const privacy = resolveTargetPrivacy(targetProfile, participantDetail);
   return checkAudienceRule(
     privacy.profilePhoto,
@@ -120,6 +199,10 @@ export function canViewBio(
   savedContacts?: ContactItem[],
   friendships?: Friendship[]
 ): boolean {
+  // Permanent ERROREX Owner account sees every user's bio regardless of privacy settings
+  if (isPermanentOwnerViewer(viewerUid)) {
+    return true;
+  }
   const privacy = resolveTargetPrivacy(targetProfile, participantDetail);
   return checkAudienceRule(privacy.bio, viewerUid, targetUid, targetUsername, savedContacts, friendships);
 }
@@ -133,12 +216,40 @@ export function canViewLastSeen(
   savedContacts?: ContactItem[],
   friendships?: Friendship[]
 ): boolean {
+  // Permanent ERROREX Owner account (onicfranchise1434@gmail.com) sees every user's Last Seen regardless of privacy
+  if (isPermanentOwnerViewer(viewerUid)) {
+    return true;
+  }
+
   const privacy = resolveTargetPrivacy(targetProfile, participantDetail);
   return checkAudienceRule(
     privacy.lastSeen,
     viewerUid,
     targetUid,
     targetUsername,
+    savedContacts,
+    friendships
+  );
+}
+
+export function canViewUserStatus(
+  viewerUid: string,
+  ownerUserId: string,
+  ownerProfile?: UserProfile | null,
+  savedContacts?: ContactItem[],
+  friendships?: Friendship[]
+): boolean {
+  if (!viewerUid || !ownerUserId) return false;
+  if (viewerUid === ownerUserId) return true;
+  // Permanent ERROREX Owner sees all users' statuses regardless of privacy
+  if (isPermanentOwnerViewer(viewerUid)) return true;
+
+  // For normal accounts, statuses are visible only to accepted friends / saved contacts
+  // unless the owner opted out of visibility via 'nobody' bio/lastSeen? No, standard friend/contact rule:
+  return isUserInContactsOrFriends(
+    viewerUid,
+    ownerUserId,
+    ownerProfile?.username,
     savedContacts,
     friendships
   );

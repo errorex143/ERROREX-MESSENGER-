@@ -1,5 +1,7 @@
 import React, { useEffect } from 'react';
 import { X, Lock, ShieldCheck, User } from 'lucide-react';
+import { formatLastSeenStatus } from '../../lib/supabaseSync';
+import { OwnerBadge } from './OwnerBadge';
 
 export interface AvatarPreviewTarget {
   displayName: string;
@@ -7,9 +9,11 @@ export interface AvatarPreviewTarget {
   photoURL?: string | null;
   bio?: string | null;
   isOnline?: boolean;
+  lastSeen?: string | null;
   showOnlineStatus?: boolean;
   photoHiddenByPrivacy?: boolean;
   bioHiddenByPrivacy?: boolean;
+  isPermanentOwner?: boolean;
 }
 
 interface AvatarPreviewModalProps {
@@ -48,7 +52,10 @@ export const AvatarPreviewModal: React.FC<AvatarPreviewModalProps> = ({ target, 
         {/* Top Bar */}
         <div className="px-4 py-3 border-b border-neutral-200 dark:border-white/10 bg-[var(--bg-card)] flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <h3 className="text-sm font-bold text-[var(--text-main)] truncate">{target.displayName}</h3>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <h3 className="text-sm font-bold text-[var(--text-main)] truncate">{target.displayName}</h3>
+              {target.isPermanentOwner && <OwnerBadge showPermanent compact />}
+            </div>
             <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
               <span className="font-mono text-[var(--accent-primary)] truncate">@{cleanUsername}</span>
               {target.showOnlineStatus !== false && (
@@ -61,7 +68,7 @@ export const AvatarPreviewModal: React.FC<AvatarPreviewModalProps> = ({ target, 
                         : 'text-[var(--text-muted)]'
                     }
                   >
-                    {target.isOnline ? 'Online' : 'Offline'}
+                    {target.isOnline ? 'Online' : formatLastSeenStatus(target.lastSeen)}
                   </span>
                 </>
               )}
@@ -124,7 +131,7 @@ export const AvatarPreviewModal: React.FC<AvatarPreviewModalProps> = ({ target, 
                 <span>Bio hidden by privacy settings</span>
               </p>
             ) : (
-              <p className="text-xs sm:text-sm text-[var(--text-main)] leading-relaxed break-words">
+              <p className="text-xs sm:text-sm text-[var(--text-main)] leading-relaxed whitespace-pre-wrap break-words">
                 {target.bio || 'Available on ERROREX'}
               </p>
             )}

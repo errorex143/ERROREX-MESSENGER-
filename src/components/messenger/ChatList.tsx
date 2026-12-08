@@ -3,15 +3,17 @@ import { Conversation, Friendship, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
 import { db, collection, onSnapshot } from '../../lib/firebase';
 import { getCollectionData } from '../../lib/standaloneApi';
-import { isUserCurrentlyOnline } from '../../lib/supabaseSync';
+import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/supabaseSync';
 import {
   canViewProfilePhoto,
   canViewBio,
   canViewLastSeen,
   canExchangeReadReceipts,
-  resolveTargetPrivacy
+  resolveTargetPrivacy,
+  isPermanentOwnerAccount
 } from '../../lib/privacyUtils';
 import { AvatarPreviewModal, AvatarPreviewTarget } from '../common/AvatarPreviewModal';
+import { OwnerBadge } from '../common/OwnerBadge';
 import { formatChatPreviewText } from '../common/CustomStickers';
 import {
   Search,
@@ -90,8 +92,13 @@ export const ChatList: React.FC<ChatListProps> = ({
   const friendships = getCollectionData<Friendship>('friendships');
   const myPrivacy = chatStore.getPrivacySettings();
 
+  const myProfile = chatStore.getUserProfile();
+
   const getLiveProfileForConv = (conv: Conversation): UserProfile | undefined => {
     if (conv.isGroup) return undefined;
+    if (chatStore.isSelfConversation(conv, currentUserId)) {
+      return directoryProfiles.find(p => p.uid === currentUserId) || myProfile;
+    }
     const otherId = conv.participants.find(p => p !== currentUserId) || conv.participants[0];
     const details = otherId ? conv.participantDetails?.[otherId] : null;
     const uName = details?.username || '';
@@ -102,6 +109,15 @@ export const ChatList: React.FC<ChatListProps> = ({
 
   const getChatTitle = (conv: Conversation): string => {
     if (conv.isGroup) return conv.groupName || 'Group Conversation';
+    if (chatStore.isSelfConversation(conv, currentUserId)) {
+      const liveSelf = getLiveProfileForConv(conv);
+      return (
+        liveSelf?.displayName ||
+        conv.participantDetails?.[currentUserId]?.displayName ||
+        myProfile.displayName ||
+        'You'
+      );
+    }
     const otherId = conv.participants.find(p => p !== currentUserId) || conv.participants[0];
     const details = otherId ? conv.participantDetails?.[otherId] : null;
     const liveProfile = getLiveProfileForConv(conv);
@@ -117,6 +133,10 @@ export const ChatList: React.FC<ChatListProps> = ({
 
   const getChatUsername = (conv: Conversation): string => {
     if (conv.isGroup) return 'group';
+    if (chatStore.isSelfConversation(conv, currentUserId)) {
+      const liveSelf = getLiveProfileForConv(conv);
+      return liveSelf?.username || conv.participantDetails?.[currentUserId]?.username || myProfile.username || 'you';
+    }
     const liveProfile = getLiveProfileForConv(conv);
     if (liveProfile?.username) return liveProfile.username;
     const otherId = conv.participants.find(p => p !== currentUserId) || conv.participants[0];
@@ -128,6 +148,15 @@ export const ChatList: React.FC<ChatListProps> = ({
 
   const getChatAvatar = (conv: Conversation): string | null => {
     if (conv.isGroup) return conv.groupPhoto || null;
+    if (chatStore.isSelfConversation(conv, currentUserId)) {
+      const liveSelf = getLiveProfileForConv(conv);
+      return (
+        liveSelf?.photoURL ||
+        myProfile.photoURL ||
+        conv.participantDetails?.[currentUserId]?.photoURL ||
+        null
+      );
+    }
     const otherId = conv.participants.find(p => p !== currentUserId) || conv.participants[0];
     const details = otherId ? conv.participantDetails?.[otherId] : null;
     const liveProfile = getLiveProfileForConv(conv);
@@ -142,6 +171,10 @@ export const ChatList: React.FC<ChatListProps> = ({
   };
 
   const getChatBio = (conv: Conversation): string => {
+    if (chatStore.isSelfConversation(conv, currentUserId)) {
+      const liveSelf = getLiveProfileForConv(conv);
+      return liveSelf?.bio || myProfile.bio || 'Message yourself · Personal Cloud';
+    }
     const otherId = conv.participants.find(p => p !== currentUserId) || conv.participants[0];
     const details = otherId ? conv.participantDetails?.[otherId] : null;
     const liveProfile = getLiveProfileForConv(conv);
@@ -245,13 +278,13 @@ export const ChatList: React.FC<ChatListProps> = ({
   return (
     <div className="w-full h-full bg-[var(--bg-list)] border-r border-[var(--accent-border)] flex flex-col shrink-0 select-none transition-colors relative">
       {/* Top Header: All Chats Details, Unread Notification Mark & Count */}
-      <div className="p-3.5 border-b border-neutral-200 dark:border-white/5 space-y-3 shrink-0">
+      <div className="p-2.5 sm:p-3.5 border-b border-neutral-200 dark:border-white/5 space-y-2 sm:space-y-3 shrink-0">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
-            <h1 className="text-sm sm:text-base font-display font-bold gold-gradient-text truncate">
+            <h1 className="text-[13px] sm:text-base font-display font-bold gold-gradient-text truncate">
               Messages & Chats
             </h1>
-            <span className="text-xs font-mono text-[var(--accent-primary)] font-semibold tabular-nums shrink-0">
+            <span className="text-[11px] sm:text-xs font-mono text-[var(--accent-primary)] font-semibold tabular-nums shrink-0">
               ({conversations.length})
             </span>
             {totalUnreadMessages > 0 && (
@@ -259,7 +292,7 @@ export const ChatList: React.FC<ChatListProps> = ({
                 type="button"
                 onClick={() => setFilter(prev => (prev === 'unread' ? 'all' : 'unread'))}
                 title="Tap to filter unread messages"
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[10px] font-mono tabular-nums font-bold shadow-sm cursor-pointer shrink-0 hover:opacity-90 transition-opacity"
+                className="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[9.5px] sm:text-[10px] font-mono tabular-nums font-bold shadow-sm cursor-pointer shrink-0 hover:opacity-90 transition-opacity"
               >
                 <Bell className="w-2.5 h-2.5 fill-current" />
                 <span>{totalUnreadMessages}</span>
@@ -270,32 +303,32 @@ export const ChatList: React.FC<ChatListProps> = ({
           <button
             type="button"
             onClick={onOpenNewChat}
-            className="min-h-[40px] py-2 px-3.5 rounded-xl gold-button text-xs font-semibold text-[var(--accent-primary)] hover:gold-glow-sm flex items-center gap-1.5 transition-all shadow-sm border border-[var(--accent-border)] hover:border-[var(--accent-primary)] whitespace-nowrap shrink-0 cursor-pointer"
+            className="min-h-[34px] sm:min-h-[38px] py-1.5 px-2.5 sm:px-3.5 rounded-xl gold-button text-[11px] sm:text-xs font-semibold text-[var(--accent-primary)] hover:gold-glow-sm flex items-center gap-1 transition-all shadow-sm border border-[var(--accent-border)] hover:border-[var(--accent-primary)] whitespace-nowrap shrink-0 cursor-pointer"
             title="Start New Conversation"
           >
-            <Plus className="w-4 h-4 stroke-[2.5]" />
-            <span className="text-xs font-bold">New Chat</span>
+            <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" />
+            <span className="font-bold">New Chat</span>
           </button>
         </div>
 
         {/* Search Bar */}
         <div className="relative">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 pointer-events-none" />
+          <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 pointer-events-none" />
           <input
             type="text"
             value={searchTerm}
             onChange={e => setSearchTerm(e.target.value)}
             placeholder="Search name, @username, or message..."
-            className="w-full pl-9 pr-10 py-2.5 sm:py-2 text-base sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] placeholder-neutral-500 focus:outline-none transition-colors shadow-inner"
+            className="w-full pl-8 sm:pl-9 pr-9 py-1.5 sm:py-2 text-[12.5px] sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] placeholder-neutral-500 focus:outline-none transition-colors shadow-inner"
           />
           {searchTerm && (
             <button
               type="button"
               onClick={() => setSearchTerm('')}
               aria-label="Clear search"
-              className="w-8 h-8 flex items-center justify-center rounded-lg absolute right-1.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-[var(--text-main)] cursor-pointer"
+              className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-lg absolute right-1.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-[var(--text-main)] cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             </button>
           )}
         </div>
@@ -305,7 +338,7 @@ export const ChatList: React.FC<ChatListProps> = ({
           <button
             type="button"
             onClick={() => setFilter('all')}
-            className={`min-h-[34px] py-1.5 px-3 rounded-xl text-[11px] font-semibold whitespace-nowrap transition-all shadow-sm cursor-pointer shrink-0 tabular-nums ${
+            className={`min-h-[30px] sm:min-h-[34px] py-1 px-2.5 sm:px-3 rounded-xl text-[10.5px] sm:text-[11px] font-semibold whitespace-nowrap transition-all shadow-sm cursor-pointer shrink-0 tabular-nums ${
               filter === 'all'
                 ? 'bg-[var(--accent-surface)] text-[var(--accent-primary)] border border-[var(--accent-primary)] font-bold'
                 : 'bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--accent-border)] hover:text-[var(--text-main)] hover:border-[var(--accent-primary)]'
@@ -316,14 +349,14 @@ export const ChatList: React.FC<ChatListProps> = ({
           <button
             type="button"
             onClick={() => setFilter('unread')}
-            className={`min-h-[34px] py-1.5 px-3 rounded-xl text-[11px] font-semibold whitespace-nowrap transition-all flex items-center gap-1.5 shadow-sm cursor-pointer shrink-0 tabular-nums ${
+            className={`min-h-[30px] sm:min-h-[34px] py-1 px-2.5 sm:px-3 rounded-xl text-[10.5px] sm:text-[11px] font-semibold whitespace-nowrap transition-all flex items-center gap-1.5 shadow-sm cursor-pointer shrink-0 tabular-nums ${
               filter === 'unread'
                 ? 'bg-[var(--accent-surface)] text-[var(--accent-primary)] border border-[var(--accent-primary)] font-bold'
                 : 'bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--accent-border)] hover:text-[var(--text-main)] hover:border-[var(--accent-primary)]'
             }`}
           >
             {unreadChatsCount > 0 && (
-              <span className="w-2 h-2 rounded-full bg-[var(--accent-primary)] shrink-0" />
+              <span className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-[var(--accent-primary)] shrink-0" />
             )}
             <span>
               Unread ({unreadChatsCount})
@@ -332,7 +365,7 @@ export const ChatList: React.FC<ChatListProps> = ({
           <button
             type="button"
             onClick={() => setFilter('pinned')}
-            className={`min-h-[34px] py-1.5 px-3 rounded-xl text-[11px] font-semibold whitespace-nowrap transition-all flex items-center gap-1 shadow-sm cursor-pointer shrink-0 tabular-nums ${
+            className={`min-h-[30px] sm:min-h-[34px] py-1 px-2.5 sm:px-3 rounded-xl text-[10.5px] sm:text-[11px] font-semibold whitespace-nowrap transition-all flex items-center gap-1 shadow-sm cursor-pointer shrink-0 tabular-nums ${
               filter === 'pinned'
                 ? 'bg-[var(--accent-surface)] text-[var(--accent-primary)] border border-[var(--accent-primary)] font-bold'
                 : 'bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--accent-border)] hover:text-[var(--text-main)] hover:border-[var(--accent-primary)]'
@@ -345,7 +378,7 @@ export const ChatList: React.FC<ChatListProps> = ({
             <button
               type="button"
               onClick={() => setFilter('archived')}
-              className={`min-h-[34px] py-1.5 px-3 rounded-xl text-[11px] font-semibold whitespace-nowrap transition-all flex items-center gap-1 shadow-sm cursor-pointer shrink-0 tabular-nums ${
+              className={`min-h-[30px] sm:min-h-[34px] py-1 px-2.5 sm:px-3 rounded-xl text-[10.5px] sm:text-[11px] font-semibold whitespace-nowrap transition-all flex items-center gap-1 shadow-sm cursor-pointer shrink-0 tabular-nums ${
                 filter === 'archived'
                   ? 'bg-[var(--accent-surface)] text-[var(--accent-primary)] border border-[var(--accent-primary)] font-bold'
                   : 'bg-[var(--bg-card)] text-[var(--text-muted)] border border-[var(--accent-border)] hover:text-[var(--text-main)] hover:border-[var(--accent-primary)]'
@@ -379,38 +412,59 @@ export const ChatList: React.FC<ChatListProps> = ({
             const avatar = getChatAvatar(conv);
             const isFromMe = conv.lastMessageSenderId === currentUserId;
 
-            const otherId = conv.participants.find(p => p !== currentUserId) || conv.participants[0];
+            const isSelfChat = chatStore.isSelfConversation(conv, currentUserId);
+            const otherId = isSelfChat
+              ? currentUserId
+              : conv.participants.find(p => p !== currentUserId) || conv.participants[0];
             const otherDetail = otherId ? conv.participantDetails?.[otherId] : undefined;
-            const liveProfile = directoryProfiles.find(
-              p => p.uid === otherId || (p.username && username && p.username.toLowerCase() === username.toLowerCase())
-            );
+            const liveProfile = isSelfChat
+              ? directoryProfiles.find(p => p.uid === currentUserId) || myProfile
+              : directoryProfiles.find(
+                  p => p.uid === otherId || (p.username && username && p.username.toLowerCase() === username.toLowerCase())
+                );
             const matchedContact = savedContacts.find(
               c => (c.username && username && c.username.toLowerCase() === username.toLowerCase()) || c.id === otherId
             );
+            const isTargetPermanentOwner =
+              !conv.isGroup &&
+              isPermanentOwnerAccount({
+                uid: otherId,
+                email: (liveProfile as any)?.email || (isSelfChat ? myProfile.email : undefined),
+                isPermanentOwner: liveProfile?.isPermanentOwner || otherDetail?.isPermanentOwner
+              });
             const allowPhoto =
               conv.isGroup ||
+              isSelfChat ||
               canViewProfilePhoto(currentUserId, otherId, username, liveProfile, otherDetail, savedContacts, friendships);
             const allowBio =
               conv.isGroup ||
+              isSelfChat ||
               canViewBio(currentUserId, otherId, username, liveProfile, otherDetail, savedContacts, friendships);
             const allowOnline =
               conv.isGroup ||
+              isSelfChat ||
               canViewLastSeen(currentUserId, otherId, username, liveProfile, otherDetail, savedContacts, friendships);
             const targetPrivacy = resolveTargetPrivacy(liveProfile, otherDetail);
-            const allowReadReceipts = conv.isGroup
-              ? myPrivacy.readReceipts !== false
-              : canExchangeReadReceipts(myPrivacy, targetPrivacy);
+            const allowReadReceipts =
+              conv.isGroup || isSelfChat
+                ? myPrivacy.readReceipts !== false
+                : canExchangeReadReceipts(myPrivacy, targetPrivacy);
 
-            const isContactNetActiveRaw = conv.isGroup
-              ? true
-              : otherId === 'vault_secure' || conv.id === 'conv_vault'
-              ? true
-              : liveProfile
-              ? isUserCurrentlyOnline(liveProfile)
-              : matchedContact
-              ? matchedContact.isOnline === true
-              : false;
+            const isContactNetActiveRaw =
+              conv.isGroup || isSelfChat
+                ? true
+                : otherId === 'vault_secure' || conv.id === 'conv_vault'
+                ? true
+                : liveProfile
+                ? isUserCurrentlyOnline(liveProfile)
+                : matchedContact
+                ? matchedContact.isOnline === true
+                : false;
             const isContactNetActive = allowOnline ? isContactNetActiveRaw : false;
+            const contactLastSeen =
+              conv.isGroup || isSelfChat || otherId === 'vault_secure' || conv.id === 'conv_vault'
+                ? null
+                : liveProfile?.lastSeen || matchedContact?.lastSeen || null;
             const visibleAvatar = allowPhoto ? avatar : null;
             const visibleBio = allowBio ? getChatBio(conv) : null;
 
@@ -432,7 +486,7 @@ export const ChatList: React.FC<ChatListProps> = ({
             return (
               <div
                 key={conv.id}
-                className={`w-full p-3.5 flex items-start gap-3 transition-colors text-left relative group cursor-pointer ${
+                className={`w-full p-2.5 sm:p-3.5 flex items-start gap-2.5 sm:gap-3 transition-colors text-left relative group cursor-pointer ${
                   isMenuOpen ? 'z-40 ' : ''
                 }${
                   isActive
@@ -449,21 +503,23 @@ export const ChatList: React.FC<ChatListProps> = ({
                   onClick={e => {
                     e.stopPropagation();
                     setDpPreviewTarget({
-                      displayName: title,
+                      displayName: isSelfChat ? `${title} (You)` : title,
                       username,
                       photoURL: visibleAvatar,
                       bio: visibleBio,
                       isOnline: isContactNetActive,
+                      lastSeen: contactLastSeen,
                       showOnlineStatus: allowOnline,
                       photoHiddenByPrivacy: !allowPhoto,
-                      bioHiddenByPrivacy: !allowBio
+                      bioHiddenByPrivacy: !allowBio,
+                      isPermanentOwner: isTargetPermanentOwner
                     });
                   }}
                   className="relative shrink-0 cursor-pointer group/dp"
                   title="Tap to view DP & Bio"
                 >
                   <div
-                    className={`w-12 h-12 rounded-full bg-neutral-200 dark:bg-neutral-900 border flex items-center justify-center text-[var(--accent-primary)] font-bold text-sm overflow-hidden shadow-inner transition-colors ${
+                    className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-neutral-200 dark:bg-neutral-900 border flex items-center justify-center text-[var(--accent-primary)] font-bold text-xs sm:text-sm overflow-hidden shadow-inner transition-colors ${
                       hasUnread
                         ? 'border-2 border-[var(--accent-primary)]'
                         : 'border-[var(--accent-border)] group-hover/dp:border-[var(--accent-primary)]'
@@ -472,7 +528,7 @@ export const ChatList: React.FC<ChatListProps> = ({
                     {visibleAvatar ? (
                       <img src={visibleAvatar} alt={title} className="w-full h-full object-cover" />
                     ) : conv.isGroup ? (
-                      <Users className="w-5 h-5 text-[var(--accent-primary)]" />
+                      <Users className="w-4 h-4 sm:w-5 sm:h-5 text-[var(--accent-primary)]" />
                     ) : (
                       title.slice(0, 1).toUpperCase()
                     )}
@@ -485,7 +541,7 @@ export const ChatList: React.FC<ChatListProps> = ({
                   )}
                   {allowOnline && (
                     <span
-                      title={isContactNetActive ? 'Online' : 'Offline'}
+                      title={isContactNetActive ? 'Online' : formatLastSeenStatus(contactLastSeen)}
                       className={`w-2.5 h-2.5 rounded-full border-2 border-[var(--bg-list)] absolute bottom-0 right-0 ${
                         isContactNetActive ? 'bg-emerald-500' : 'bg-neutral-500'
                       }`}
@@ -494,13 +550,19 @@ export const ChatList: React.FC<ChatListProps> = ({
                 </button>
 
                 {/* Details Column: Title, Username, Last Message, Time, Badges */}
-                <div className="flex-1 min-w-0 pr-10">
+                <div className="flex-1 min-w-0 pr-8">
                   <div className="flex items-center justify-between gap-2 mb-0.5">
-                    <div className="flex items-center gap-1.5 min-w-0 flex-1 pr-1">
-                      <span className="text-[13px] sm:text-xs font-bold text-[var(--text-main)] truncate">
+                    <div className="flex items-center gap-1 min-w-0 flex-1 pr-1">
+                      <span className="text-[12.5px] sm:text-xs font-bold text-[var(--text-main)] truncate">
                         {title}
                       </span>
-                      <span className="text-[10px] font-mono text-[var(--accent-primary)] truncate opacity-80 shrink-0 max-w-[82px] sm:max-w-[120px]">
+                      {isSelfChat && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold text-[var(--accent-primary)] shrink-0">
+                          You
+                        </span>
+                      )}
+                      {isTargetPermanentOwner && <OwnerBadge compact />}
+                      <span className="text-[9.5px] sm:text-[10px] font-mono text-[var(--accent-primary)] truncate opacity-80 shrink-0 max-w-[70px] sm:max-w-[110px]">
                         @{username}
                       </span>
                       {conv.isPinned && (
@@ -533,7 +595,7 @@ export const ChatList: React.FC<ChatListProps> = ({
 
                   <div className="flex items-center justify-between gap-2">
                     <div
-                      className={`flex items-center gap-1 min-w-0 text-xs truncate pr-2 ${
+                      className={`flex items-center gap-1 min-w-0 text-[11px] sm:text-xs truncate pr-2 ${
                         hasUnread
                           ? 'text-[var(--text-main)] font-semibold'
                           : 'text-[var(--text-muted)]'
@@ -554,13 +616,19 @@ export const ChatList: React.FC<ChatListProps> = ({
                           </span>
                         )
                       )}
-                      {conv.lastMessageText?.startsWith('🎤') ? (
+                      {conv.lastMessageText?.startsWith('🎤') || conv.lastMessageText?.startsWith('①') ? (
                         <span className="flex items-center gap-1 text-[var(--accent-primary)] font-mono text-[11px] truncate">
                           <Mic className="w-3 h-3 shrink-0" />
-                          <span>Voice memo</span>
+                          <span>{conv.lastMessageText?.startsWith('①') ? '1x Voice memo' : 'Voice memo'}</span>
                         </span>
                       ) : (
-                        <span className="truncate">{formatChatPreviewText(conv.lastMessageText)}</span>
+                        <span className="truncate">
+                          {conv.lastMessageText
+                            ? formatChatPreviewText(conv.lastMessageText)
+                            : isSelfChat
+                            ? 'Message yourself · Saved Notes'
+                            : ''}
+                        </span>
                       )}
                     </div>
 
@@ -631,16 +699,20 @@ export const ChatList: React.FC<ChatListProps> = ({
                         <span>{hasUnread ? 'Mark as Read' : 'Mark as Unread'}</span>
                       </button>
 
-                      <div className="h-px bg-neutral-200 dark:bg-white/10 my-1" />
+                      {!isSelfChat && (
+                        <>
+                          <div className="h-px bg-neutral-200 dark:bg-white/10 my-1" />
 
-                      <button
-                        type="button"
-                        onClick={e => handleRequestDeleteChat(e, conv.id)}
-                        className="w-full px-3.5 py-2.5 text-xs flex items-center gap-2.5 hover:bg-rose-500/15 text-rose-500 dark:text-rose-400 text-left transition-colors cursor-pointer font-semibold"
-                      >
-                        <Trash2 className="w-4 h-4 shrink-0" />
-                        <span>Delete Chat</span>
-                      </button>
+                          <button
+                            type="button"
+                            onClick={e => handleRequestDeleteChat(e, conv.id)}
+                            className="w-full px-3.5 py-2.5 text-xs flex items-center gap-2.5 hover:bg-rose-500/15 text-rose-500 dark:text-rose-400 text-left transition-colors cursor-pointer font-semibold"
+                          >
+                            <Trash2 className="w-4 h-4 shrink-0" />
+                            <span>Delete Chat</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>

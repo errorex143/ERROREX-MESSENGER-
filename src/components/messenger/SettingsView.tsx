@@ -4,7 +4,10 @@ import { useTheme } from '../../context/ThemeContext';
 import { THEMES } from '../../context/ThemeContext';
 import { PrivacySettings } from '../../types';
 import { chatStore } from '../../lib/chatStore';
+import { isPermanentProtectedEmail, isPermanentOwnerAccount } from '../../lib/privacyUtils';
 import { AvatarCropModal } from '../common/AvatarCropModal';
+import { OwnerBadge } from '../common/OwnerBadge';
+import { NotificationSettingsCard } from '../common/NotificationSettingsCard';
 import {
   Palette,
   KeyRound,
@@ -48,6 +51,7 @@ const STATUS_PRESETS = [
 export const SettingsView: React.FC = () => {
   const {
     user,
+    userProfile,
     verifyPin,
     setupPin,
     lockMessenger,
@@ -252,24 +256,33 @@ export const SettingsView: React.FC = () => {
     }
   };
 
+  const isPermanentOwner = isPermanentOwnerAccount(
+    userProfile || {
+      uid: user?.uid || storedProfile.uid,
+      email: user?.email || storedProfile.email,
+      isPermanentOwner: storedProfile.isPermanentOwner
+    }
+  );
+
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-3 sm:p-5 md:p-6 overflow-y-auto transition-colors">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors">
       <div className="w-full max-w-4xl mx-auto flex flex-col min-w-0 pb-6">
       {/* Header */}
-      <div className="flex items-center justify-between pb-4 border-b border-neutral-200 dark:border-white/5">
-        <div>
-          <h1 className="text-base sm:text-lg font-display font-bold gold-gradient-text flex items-center gap-2">
-            <span>Settings & Preferences</span>
+      <div className="flex items-center justify-between gap-2 pb-2.5 sm:pb-4 border-b border-neutral-200 dark:border-white/5">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          <h1 className="text-sm sm:text-lg font-display font-bold gold-gradient-text flex items-center gap-2">
+            <span>Settings &amp; Preferences</span>
           </h1>
+          {isPermanentOwner && <OwnerBadge showPermanent />}
         </div>
       </div>
 
       {/* 4 Function Buttons: Theme Color, Privacy, PROFILE IDENTITY, Secret 8 Digit */}
-      <div className="mt-4 p-2 sm:p-2.5 rounded-2xl bg-[var(--bg-card)] border border-neutral-300 dark:border-white/5 w-full">
+      <div className="mt-3 sm:mt-4 p-1.5 sm:p-2.5 rounded-2xl bg-[var(--bg-card)] border border-neutral-300 dark:border-white/5 w-full">
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-2">
           <button
             onClick={() => setActiveTab('appearance')}
-            className={`py-2 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+            className={`min-h-[34px] sm:min-h-[40px] py-1.5 sm:py-2 px-2 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
               activeTab === 'appearance'
                 ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold shadow-sm'
                 : 'bg-[var(--bg-sidebar)] border border-neutral-200 dark:border-white/5 text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -281,7 +294,7 @@ export const SettingsView: React.FC = () => {
 
           <button
             onClick={() => setActiveTab('privacy')}
-            className={`py-2 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+            className={`min-h-[34px] sm:min-h-[40px] py-1.5 sm:py-2 px-2 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
               activeTab === 'privacy'
                 ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold shadow-sm'
                 : 'bg-[var(--bg-sidebar)] border border-neutral-200 dark:border-white/5 text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -293,7 +306,7 @@ export const SettingsView: React.FC = () => {
 
           <button
             onClick={() => setActiveTab('profile')}
-            className={`py-2 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+            className={`min-h-[34px] sm:min-h-[40px] py-1.5 sm:py-2 px-2 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
               activeTab === 'profile'
                 ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold shadow-sm'
                 : 'bg-[var(--bg-sidebar)] border border-neutral-200 dark:border-white/5 text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -305,7 +318,7 @@ export const SettingsView: React.FC = () => {
 
           <button
             onClick={() => setActiveTab('pin')}
-            className={`py-2 px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+            className={`min-h-[34px] sm:min-h-[40px] py-1.5 sm:py-2 px-2 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
               activeTab === 'pin'
                 ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold shadow-sm'
                 : 'bg-[var(--bg-sidebar)] border border-neutral-200 dark:border-white/5 text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -440,14 +453,14 @@ export const SettingsView: React.FC = () => {
                     onClick={() => setTheme(th.id)}
                     aria-label={`Select color ${th.id}`}
                     aria-pressed={isSelected}
-                    className={`aspect-square min-h-[48px] rounded-2xl border cursor-pointer transition-all flex items-center justify-center shadow-sm ${
+                    className={`aspect-square min-h-[42px] sm:min-h-[48px] rounded-xl sm:rounded-2xl border cursor-pointer transition-all flex items-center justify-center shadow-sm ${
                       isSelected
                         ? 'bg-[var(--accent-surface)] border-2 border-[var(--accent-primary)] scale-105 shadow-md'
                         : 'bg-[var(--bg-card)] border-neutral-200 dark:border-neutral-800 hover:border-[var(--accent-border)] hover:scale-105'
                     }`}
                   >
                     <div
-                      className="w-8 h-8 sm:w-9 sm:h-9 rounded-full border-2 border-white/30 shadow-inner flex items-center justify-center"
+                      className="w-7 h-7 sm:w-9 sm:h-9 rounded-full border-2 border-white/30 shadow-inner flex items-center justify-center"
                       style={{ background: swatchBg }}
                     >
                       {isSelected && (
@@ -570,6 +583,9 @@ export const SettingsView: React.FC = () => {
               />
             </button>
           </div>
+
+          {/* 5. Device Notifications */}
+          <NotificationSettingsCard />
         </div>
       )}
 
@@ -592,9 +608,13 @@ export const SettingsView: React.FC = () => {
                 </p>
               </div>
             </div>
-            <span className="text-[10px] font-mono px-2.5 py-1 rounded-full bg-black/40 border border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold">
-              VERIFIED 👑
-            </span>
+            {isPermanentOwner ? (
+              <OwnerBadge showPermanent />
+            ) : (
+              <span className="text-[10px] font-mono px-2.5 py-1 rounded-full bg-black/40 border border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold">
+                VERIFIED 👑
+              </span>
+            )}
           </div>
 
           {profileSavedNotice && (
@@ -606,7 +626,7 @@ export const SettingsView: React.FC = () => {
 
           <form onSubmit={handleSaveProfile} className="space-y-4">
             {/* WhatsApp DP Changer */}
-            <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex flex-col sm:flex-row items-center gap-4 shadow-sm">
+            <div className="p-3 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex flex-col sm:flex-row items-center gap-3 sm:gap-4 shadow-sm">
               <div className="relative group shrink-0">
                 <div className="w-20 h-20 rounded-full bg-neutral-200 dark:bg-neutral-900 border-2 border-[var(--accent-border)] gold-glow flex items-center justify-center text-[var(--accent-primary)] font-bold text-2xl overflow-hidden shadow-md">
                   {photoURL ? (
@@ -633,10 +653,18 @@ export const SettingsView: React.FC = () => {
                 />
               </div>
 
-              <div className="flex-1 text-center sm:text-left space-y-1.5">
+              <div className="flex-1 text-center sm:text-left space-y-1.5 min-w-0">
                 <div>
-                  <h3 className="text-xs font-bold text-[var(--text-main)]">{displayName}</h3>
+                  <div className="flex items-center justify-center sm:justify-start gap-1.5 flex-wrap">
+                    <h3 className="text-xs font-bold text-[var(--text-main)]">{displayName}</h3>
+                    {isPermanentOwner && <OwnerBadge showPermanent compact />}
+                  </div>
                   <p className="text-[11px] font-mono text-[var(--accent-primary)]">@{username}</p>
+                  {bio && (
+                    <p className="text-[11px] text-[var(--text-muted)] mt-1 whitespace-pre-wrap break-words leading-relaxed">
+                      {bio}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-0.5">
@@ -737,15 +765,15 @@ export const SettingsView: React.FC = () => {
                     About / Bio Status (Changeable)
                   </label>
                   <span className="text-[10px] text-neutral-500 font-mono tabular-nums">
-                    {bio.length}/80
+                    {bio.length}/100
                   </span>
                 </div>
                 <textarea
                   rows={2}
-                  maxLength={80}
+                  maxLength={100}
                   value={bio}
-                  onChange={e => setBio(e.target.value.slice(0, 80))}
-                  placeholder="Tell contacts about yourself (max 80 chars)..."
+                  onChange={e => setBio(e.target.value.slice(0, 100))}
+                  placeholder="Tell contacts about yourself (max 100 chars)..."
                   className="w-full px-3.5 py-2 text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
                 />
 
@@ -757,7 +785,7 @@ export const SettingsView: React.FC = () => {
                       <button
                         key={idx}
                         type="button"
-                        onClick={() => setBio(preset.slice(0, 80))}
+                        onClick={() => setBio(preset.slice(0, 100))}
                         className={`py-0.5 px-2 rounded-lg text-[10px] border transition-colors ${
                           bio === preset
                             ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] font-semibold'
@@ -918,35 +946,51 @@ export const SettingsView: React.FC = () => {
             </button>
           </div>
 
-          {/* Permanent Remove Account (Only inside Secret section) */}
-          <div className="p-4 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-rose-500/35 space-y-3 shadow-sm">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h4 className="text-xs font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
-                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>Permanent Remove Account</span>
+          {/* Permanent Remove Account (Locked for permanent ERROREX root account) */}
+          {isPermanentProtectedEmail(user?.email) ? (
+            <div className="p-4 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-emerald-500/35 space-y-2 shadow-sm">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-emerald-500 dark:text-emerald-400 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  <span>Permanent Protected Account</span>
                 </h4>
-                <p className="text-[10px] text-[var(--text-muted)] mt-0.5 leading-relaxed">
-                  Verify your Gmail and account password to permanently remove your entire account and data.
-                </p>
+                <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-emerald-500/15 text-emerald-500 dark:text-emerald-400 border border-emerald-500/30">
+                  Permanent Active
+                </span>
               </div>
-
-              {deleteStep === 'idle' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDeleteEmail(user?.email || '');
-                    setDeletePassword('');
-                    setDeleteError(null);
-                    setDeleteStep('credentials');
-                  }}
-                  className="min-h-[44px] py-2 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs text-white font-bold flex items-center justify-center gap-1.5 cursor-pointer w-full sm:w-auto shrink-0 shadow-sm transition-colors"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Remove Account</span>
-                </button>
-              )}
+              <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                Gmail <span className="font-mono font-semibold text-[var(--text-main)]">{user?.email}</span> (ERROREX) is permanently locked against deletion and has global Last Seen access for all users.
+              </p>
             </div>
+          ) : (
+            <div className="p-4 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-rose-500/35 space-y-3 shadow-sm">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-xs font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Permanent Remove Account</span>
+                  </h4>
+                  <p className="text-[10px] text-[var(--text-muted)] mt-0.5 leading-relaxed">
+                    Verify your Gmail and account password to permanently remove your entire account and data.
+                  </p>
+                </div>
+
+                {deleteStep === 'idle' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteEmail(user?.email || '');
+                      setDeletePassword('');
+                      setDeleteError(null);
+                      setDeleteStep('credentials');
+                    }}
+                    className="min-h-[44px] py-2 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs text-white font-bold flex items-center justify-center gap-1.5 cursor-pointer w-full sm:w-auto shrink-0 shadow-sm transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remove Account</span>
+                  </button>
+                )}
+              </div>
 
             {deleteError && (
               <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-rose-600 dark:text-rose-300 text-xs flex items-start gap-2">
@@ -1054,7 +1098,8 @@ export const SettingsView: React.FC = () => {
                 </div>
               </div>
             )}
-          </div>
+            </div>
+          )}
         </div>
       )}
       </div>
@@ -1064,6 +1109,10 @@ export const SettingsView: React.FC = () => {
         onConfirm={cropped => {
           setPhotoURL(cropped);
           setCropSourceUrl(null);
+          chatStore.saveUserProfile({ photoURL: cropped });
+          void updateUserProfile({ photoURL: cropped }).catch(() => {});
+          setProfileSavedNotice(true);
+          setTimeout(() => setProfileSavedNotice(false), 3000);
         }}
         onCancel={() => setCropSourceUrl(null)}
       />

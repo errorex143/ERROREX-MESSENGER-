@@ -3,17 +3,20 @@ import { ChatMessage, Conversation, FriendRequest, Friendship, PrivacySettings, 
 import { chatStore } from '../../lib/chatStore';
 import { db, collection, onSnapshot, addDoc, updateDoc, doc } from '../../lib/firebase';
 import { getCollectionData } from '../../lib/standaloneApi';
-import { isUserCurrentlyOnline } from '../../lib/supabaseSync';
+import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/supabaseSync';
 import {
   canViewProfilePhoto,
   canViewBio,
   canViewLastSeen,
   canExchangeReadReceipts,
-  resolveTargetPrivacy
+  resolveTargetPrivacy,
+  isPermanentOwnerAccount
 } from '../../lib/privacyUtils';
 import { useTheme, THEMES } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
 import { EmojiKeyboard, LIVE_STICKERS } from '../common/EmojiKeyboard';
+import { ReactionEmojiPicker } from '../common/ReactionEmojiPicker';
+import { OwnerBadge } from '../common/OwnerBadge';
 import { parseStickerToken, StickerIllustration, toStickerToken } from '../common/CustomStickers';
 import { parseCustomStickerMessage, encodeCustomStickerMessage } from '../../lib/customStickerStore';
 import { CreatedStickerView } from '../common/CreatedStickerView';
@@ -70,7 +73,8 @@ import {
   MoreVertical,
   Ban,
   Upload,
-  RotateCcw
+  RotateCcw,
+  Plus
 } from 'lucide-react';
 
 const HERALDIC_AVATARS = [
@@ -98,30 +102,103 @@ interface ChatWindowProps {
   onCloseMobileChat?: () => void;
 }
 
-// WhatsApp-style Voice Note Player component
+// WhatsApp-style Voice Note Player component (supports regular & strict 1x One-Time voice notes)
 const VoiceNoteBubble: React.FC<{
   mediaUrl?: string;
   duration?: number;
   isOwn: boolean;
-}> = ({ mediaUrl, duration = 7, isOwn }) => {
+  isOneTime?: boolean;
+  isConsumed?: boolean;
+  wasStartedPreviously?: boolean;
+  recipientListened?: boolean;
+  onStartOnce?: () => void;
+  onConsumeOnce?: () => void;
+}> = ({
+  mediaUrl,
+  duration = 7,
+  isOwn,
+  isOneTime = false,
+  isConsumed = false,
+  wasStartedPreviously = false,
+  recipientListened = false,
+  onStartOnce,
+  onConsumeOnce
+}) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [localConsumed, setLocalConsumed] = useState(() => Boolean(isOneTime && !isOwn && wasStartedPreviously));
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const animIntervalRef = useRef<any>(null);
+  const startedPlaybackRef = useRef(false);
+  const consumedDoneRef = useRef(Boolean(isOneTime && !isOwn && (isConsumed || wasStartedPreviously)));
+  const onStartOnceRef = useRef(onStartOnce);
+  onStartOnceRef.current = onStartOnce;
+  const onConsumeOnceRef = useRef(onConsumeOnce);
+  onConsumeOnceRef.current = onConsumeOnce;
+
+  const isLocked = isOneTime && !isOwn && (isConsumed || localConsumed);
+
+  const finalizeOnceConsumption = () => {
+    if (!isOneTime || isOwn || consumedDoneRef.current) return;
+    consumedDoneRef.current = true;
+    setLocalConsumed(true);
+    setIsPlaying(false);
+    setProgress(0);
+    if (audioRef.current) {
+      try {
+        audioRef.current.pause();
+        audioRef.current.src = '';
+      } catch {
+        // quiet
+      }
+      audioRef.current = null;
+    }
+    onConsumeOnceRef.current?.();
+  };
+
+  // If this 1x message was started in a prior session/mount before finishing, immediately seal it permanently
+  useEffect(() => {
+    if (isOneTime && !isOwn && wasStartedPreviously && !isConsumed) {
+      onConsumeOnceRef.current?.();
+    }
+  }, [isOneTime, isOwn, wasStartedPreviously, isConsumed]);
 
   useEffect(() => {
-    return () => {
-      if (animIntervalRef.current) clearInterval(animIntervalRef.current);
+    const handleUnload = () => {
+      if (isOneTime && !isOwn && startedPlaybackRef.current && !consumedDoneRef.current) {
+        consumedDoneRef.current = true;
+        onConsumeOnceRef.current?.();
+      }
     };
-  }, []);
+    window.addEventListener('beforeunload', handleUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleUnload);
+      if (animIntervalRef.current) clearInterval(animIntervalRef.current);
+      if (audioRef.current) {
+        try {
+          audioRef.current.pause();
+          audioRef.current.src = '';
+        } catch {
+          // quiet
+        }
+      }
+      if (isOneTime && !isOwn && startedPlaybackRef.current && !consumedDoneRef.current) {
+        consumedDoneRef.current = true;
+        onConsumeOnceRef.current?.();
+      }
+    };
+  }, [isOneTime, isOwn]);
 
   const togglePlay = () => {
+    if (isLocked || (isOneTime && !isOwn && consumedDoneRef.current)) return;
+
     if (mediaUrl) {
       if (!audioRef.current) {
         audioRef.current = new Audio(mediaUrl);
         audioRef.current.onended = () => {
           setIsPlaying(false);
           setProgress(0);
+          finalizeOnceConsumption();
         };
         audioRef.current.ontimeupdate = () => {
           if (audioRef.current && audioRef.current.duration) {
@@ -131,9 +208,24 @@ const VoiceNoteBubble: React.FC<{
       }
 
       if (isPlaying) {
+        // For 1x voice messages, pausing/stopping locks it after listening starts so it can never be reopened
+        if (isOneTime && !isOwn) {
+          finalizeOnceConsumption();
+          return;
+        }
         audioRef.current.pause();
         setIsPlaying(false);
       } else {
+        if (isOneTime && !isOwn) {
+          if (startedPlaybackRef.current) {
+            finalizeOnceConsumption();
+            return;
+          }
+          startedPlaybackRef.current = true;
+          onStartOnceRef.current?.();
+        } else {
+          startedPlaybackRef.current = true;
+        }
         audioRef.current.play().then(() => setIsPlaying(true)).catch(e => {
           console.warn('Audio play error, using simulated playback:', e);
           simulatePlayback();
@@ -145,12 +237,24 @@ const VoiceNoteBubble: React.FC<{
   };
 
   const simulatePlayback = () => {
+    if (isLocked) return;
     if (isPlaying) {
+      if (isOneTime && !isOwn) {
+        if (animIntervalRef.current) clearInterval(animIntervalRef.current);
+        finalizeOnceConsumption();
+        return;
+      }
       setIsPlaying(false);
       if (animIntervalRef.current) clearInterval(animIntervalRef.current);
     } else {
+      if (isOneTime && !isOwn) {
+        startedPlaybackRef.current = true;
+        onStartOnceRef.current?.();
+      } else {
+        startedPlaybackRef.current = true;
+      }
       setIsPlaying(true);
-      const totalSteps = 70;
+      const totalSteps = Math.max(20, (duration || 5) * 10);
       let step = 0;
       animIntervalRef.current = setInterval(() => {
         step++;
@@ -159,29 +263,54 @@ const VoiceNoteBubble: React.FC<{
           clearInterval(animIntervalRef.current);
           setIsPlaying(false);
           setProgress(0);
+          finalizeOnceConsumption();
         }
       }, 100);
     }
   };
 
+  if (isLocked) {
+    return (
+      <div className="flex items-center gap-2 p-2 px-2.5 rounded-xl bg-black/20 border border-white/10 min-w-[165px] sm:min-w-[210px] opacity-80 select-none">
+        <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-neutral-700/70 text-neutral-300 flex items-center justify-center shrink-0 text-[11px] font-bold border border-white/15">
+          1x
+        </div>
+        <div className="flex-1 min-w-0">
+          <p className="text-[11px] font-semibold text-neutral-300 truncate">Voice Played</p>
+          <p className="text-[9.5px] font-mono text-neutral-400 truncate">One-time audio expired</p>
+        </div>
+        <Lock className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+      </div>
+    );
+  }
+
   return (
-    <div className="flex items-center gap-2.5 sm:gap-3 p-2 px-2.5 sm:px-3 rounded-2xl bg-black/25 border border-white/10 min-w-[185px] sm:min-w-[235px]">
+    <div className="flex items-center gap-2 sm:gap-2.5 p-1.5 sm:p-2 px-2 sm:px-2.5 rounded-2xl bg-black/25 border border-white/10 min-w-[168px] sm:min-w-[225px]">
       <button
         type="button"
         onClick={togglePlay}
-        className="w-9 h-9 rounded-full bg-[var(--accent-primary)] text-black flex items-center justify-center shrink-0 hover:scale-105 active:scale-95 transition-all shadow-md"
-        title={isPlaying ? 'Pause voice memo' : 'Play voice memo'}
+        className={`relative w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center shrink-0 hover:scale-105 active:scale-95 transition-all shadow-md cursor-pointer ${
+          isOneTime
+            ? 'bg-amber-400 text-black ring-2 ring-amber-300/60'
+            : 'bg-[var(--accent-primary)] text-black'
+        }`}
+        title={isPlaying ? (isOneTime && !isOwn ? 'Stop & expire 1x voice' : 'Pause voice memo') : (isOneTime ? 'Listen once (1x)' : 'Play voice memo')}
       >
         {isPlaying ? (
-          <Pause className="w-4 h-4 fill-current" />
+          <Pause className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-current" />
         ) : (
-          <Play className="w-4 h-4 ml-0.5 fill-current" />
+          <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 ml-0.5 fill-current" />
+        )}
+        {isOneTime && (
+          <span className="absolute -top-1 -right-1 px-1 min-w-[15px] h-[15px] rounded-full bg-black text-amber-300 border border-amber-400 text-[8.5px] font-mono font-extrabold flex items-center justify-center leading-none">
+            1
+          </span>
         )}
       </button>
 
-      <div className="flex-1 flex flex-col gap-1">
+      <div className="flex-1 flex flex-col gap-0.5 sm:gap-1 min-w-0">
         {/* Animated Waveform Visualizer */}
-        <div className="flex items-center gap-0.5 h-6">
+        <div className="flex items-center gap-0.5 h-5 sm:h-6">
           {[40, 70, 30, 90, 60, 100, 45, 80, 55, 95, 35, 85, 65, 45, 75, 90, 50, 70].map((h, i) => {
             const barProgress = (i / 18) * 100;
             const isFilled = progress >= barProgress;
@@ -189,7 +318,7 @@ const VoiceNoteBubble: React.FC<{
               <span
                 key={i}
                 style={{ height: `${h}%` }}
-                className={`w-1 rounded-full transition-all duration-150 ${
+                className={`w-0.5 sm:w-1 rounded-full transition-all duration-150 ${
                   isFilled
                     ? 'bg-[var(--accent-primary)]'
                     : isOwn
@@ -201,12 +330,22 @@ const VoiceNoteBubble: React.FC<{
           })}
         </div>
 
-        <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400">
-          <span className="flex items-center gap-1">
-            <Volume2 className="w-3 h-3 text-[var(--accent-primary)]" />
-            <span>Voice Memo</span>
+        <div className="flex items-center justify-between gap-1.5 text-[9.5px] sm:text-[10px] font-mono text-neutral-400">
+          <span className="flex items-center gap-1 truncate">
+            <Volume2 className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-[var(--accent-primary)] shrink-0" />
+            <span className="truncate">
+              {isOneTime
+                ? isOwn
+                  ? recipientListened
+                    ? '1x Played'
+                    : '1x Voice'
+                  : isPlaying
+                  ? 'Listening 1x...'
+                  : '1x Listen Once'
+                : 'Voice Memo'}
+            </span>
           </span>
-          <span>0:{duration < 10 ? `0${duration}` : duration}</span>
+          <span className="shrink-0">0:{duration < 10 ? `0${duration}` : duration}</span>
         </div>
       </div>
     </div>
@@ -246,6 +385,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   // Delete message modal state (Delete for everyone vs Delete for me)
   const [messageToDelete, setMessageToDelete] = useState<ChatMessage | null>(null);
+  const [reactionPickerMessageId, setReactionPickerMessageId] = useState<string | null>(null);
   const [dpPreviewTarget, setDpPreviewTarget] = useState<AvatarPreviewTarget | null>(null);
   const [stickerTapTarget, setStickerTapTarget] = useState<ChatStickerTapTarget | null>(null);
   const [remixStickerDraft, setRemixStickerDraft] = useState<StickerCreatorDraft | null>(null);
@@ -406,15 +546,26 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setIsClearChatModalOpen(false);
   };
 
-  // Voice recording state
+  // Voice recording state + auto-growing composer textarea ref
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [isOneTimeVoice, setIsOneTimeVoice] = useState(false);
+  const isOneTimeVoiceRef = useRef(false);
+  const recordingSecondsRef = useRef(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<any>(null);
 
+  const messageTextareaRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const el = messageTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 112)}px`;
+  }, [inputText, isRecording]);
 
   const [directoryProfiles, setDirectoryProfiles] = useState<UserProfile[]>(() =>
     getCollectionData('userProfiles') as UserProfile[]
@@ -462,48 +613,72 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     };
   }, []);
 
-  const otherParticipantId =
-    conversation.participants.find(p => p !== currentUserId) || conversation.participants[0] || '';
+  const isSelfChat = chatStore.isSelfConversation(conversation, currentUserId);
+  const otherParticipantId = isSelfChat
+    ? currentUserId
+    : conversation.participants.find(p => p !== currentUserId) || conversation.participants[0] || '';
 
   const chatUsername = conversation.isGroup
     ? 'group'
+    : isSelfChat
+    ? userProfile?.username || storedProfile.username || 'you'
     : conversation.participantDetails?.[otherParticipantId]?.username || 'contact';
 
   // Check saved contacts & live directory profiles
   const allContacts = chatStore.getContacts();
-  const contactItem = allContacts.find(
-    c => (c.username && chatUsername && c.username.toLowerCase() === chatUsername.toLowerCase()) ||
-         c.id === otherParticipantId
-  );
-  const liveProfile = directoryProfiles.find(
-    p => p.uid === otherParticipantId || (p.username && chatUsername && p.username.toLowerCase() === chatUsername.toLowerCase())
-  );
+  const contactItem = isSelfChat
+    ? undefined
+    : allContacts.find(
+        c =>
+          (c.username && chatUsername && c.username.toLowerCase() === chatUsername.toLowerCase()) ||
+          c.id === otherParticipantId
+      );
+  const liveProfile = isSelfChat
+    ? userProfile || storedProfile
+    : directoryProfiles.find(
+        p => p.uid === otherParticipantId || (p.username && chatUsername && p.username.toLowerCase() === chatUsername.toLowerCase())
+      );
+
+  const otherDetail = otherParticipantId ? conversation.participantDetails?.[otherParticipantId] : undefined;
+  const isTargetPermanentOwner =
+    !conversation.isGroup &&
+    isPermanentOwnerAccount({
+      uid: otherParticipantId,
+      email: (liveProfile as any)?.email,
+      isPermanentOwner: liveProfile?.isPermanentOwner || otherDetail?.isPermanentOwner
+    });
 
   const chatTitle = conversation.isGroup
     ? conversation.groupName || 'Group Conversation'
+    : isSelfChat
+    ? userProfile?.displayName || storedProfile.displayName || currentUserName || 'You'
     : contactItem?.name ||
       liveProfile?.displayName ||
-      conversation.participantDetails?.[otherParticipantId]?.displayName ||
+      otherDetail?.displayName ||
       conversation.groupName ||
       'Private Contact';
 
   const friendships = friendshipsList;
-  const otherDetail = otherParticipantId ? conversation.participantDetails?.[otherParticipantId] : undefined;
 
   const resolvedOtherUid =
+    !isSelfChat &&
     otherParticipantId &&
     otherParticipantId !== currentUserId &&
     !otherParticipantId.startsWith('contact_')
       ? otherParticipantId
-      : liveProfile?.uid || '';
+      : !isSelfChat
+      ? liveProfile?.uid || ''
+      : '';
 
   const isVaultOrGroup =
     Boolean(conversation.isGroup) ||
+    isSelfChat ||
     conversation.id === 'conv_vault' ||
     otherParticipantId === 'vault_secure';
 
   const isAcceptedFriend =
     isVaultOrGroup ||
+    isSelfChat ||
     Boolean(
       resolvedOtherUid &&
         friendshipsList.some(
@@ -536,21 +711,24 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const allowPhoto =
     conversation.isGroup ||
+    isSelfChat ||
     canViewProfilePhoto(currentUserId, otherParticipantId, chatUsername, liveProfile, otherDetail, allContacts, friendships);
   const allowBio =
     conversation.isGroup ||
+    isSelfChat ||
     canViewBio(currentUserId, otherParticipantId, chatUsername, liveProfile, otherDetail, allContacts, friendships);
   const allowOnline =
     conversation.isGroup ||
+    isSelfChat ||
     canViewLastSeen(currentUserId, otherParticipantId, chatUsername, liveProfile, otherDetail, allContacts, friendships);
   const targetPrivacy = resolveTargetPrivacy(liveProfile, otherDetail);
-  const allowReadReceipts = conversation.isGroup
+  const allowReadReceipts = conversation.isGroup || isSelfChat
     ? privacy.readReceipts !== false
     : canExchangeReadReceipts(privacy, targetPrivacy);
 
   const isContactOnlineRaw = !isBrowserOnline
     ? false
-    : conversation.isGroup
+    : conversation.isGroup || isSelfChat
     ? true
     : otherParticipantId === 'vault_secure' || conversation.id === 'conv_vault'
     ? true
@@ -561,31 +739,52 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     : false;
 
   const isContactOnline = allowOnline ? isContactOnlineRaw : false;
+  const contactLastSeen =
+    conversation.isGroup || isSelfChat || otherParticipantId === 'vault_secure' || conversation.id === 'conv_vault'
+      ? null
+      : liveProfile?.lastSeen || contactItem?.lastSeen || null;
+  const offlineFullLabel = formatLastSeenStatus(contactLastSeen);
+  const offlineCompactLabel = formatLastSeenStatus(contactLastSeen, true);
 
   const rawAvatar = conversation.isGroup
     ? conversation.groupPhoto
     : liveProfile?.photoURL || contactItem?.photoURL || otherDetail?.photoURL;
   const chatAvatar = allowPhoto ? rawAvatar : undefined;
 
-  const rawBio =
-    liveProfile?.bio ||
-    otherDetail?.bio ||
-    contactItem?.bio ||
-    'Encrypted contact • Active on ERROREX Sovereign Network';
+  const rawBio = isSelfChat
+    ? userProfile?.bio || storedProfile.bio || 'Personal Space · Message Yourself'
+    : liveProfile?.bio ||
+      otherDetail?.bio ||
+      contactItem?.bio ||
+      'Encrypted contact • Active on ERROREX Sovereign Network';
   const visibleBio = allowBio ? rawBio : null;
   const chatBio = allowBio ? rawBio : 'Bio hidden by privacy settings';
 
-  // Subscribe to real-time chat updates & mark conversation as seen/read
+  // Subscribe to real-time chat updates & mark conversation as seen/read when visible
   useEffect(() => {
-    setMessages(chatStore.getMessages(conversation.id));
-    chatStore.markAsRead(conversation.id, currentUserId);
-
-    const unsubscribe = chatStore.subscribe(() => {
+    const syncAndMarkIfVisible = () => {
       setMessages(chatStore.getMessages(conversation.id));
-      chatStore.markAsRead(conversation.id, currentUserId);
-    });
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        chatStore.markAsRead(conversation.id, currentUserId);
+      }
+    };
 
-    return () => unsubscribe();
+    syncAndMarkIfVisible();
+    const unsubscribe = chatStore.subscribe(syncAndMarkIfVisible);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        chatStore.markAsRead(conversation.id, currentUserId);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+    };
   }, [conversation.id, currentUserId]);
 
   // Scroll to bottom when messages update
@@ -627,6 +826,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   // Start Voice Recording
   const startRecording = async () => {
     if (conversation.isBlocked || !isAcceptedFriend) return;
+    recordingSecondsRef.current = 0;
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('getUserMedia not supported');
@@ -644,6 +844,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
       mediaRecorder.onstop = () => {
         const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        const finalDur = Math.max(1, recordingSecondsRef.current);
+        const sendAsOnce = isOneTimeVoiceRef.current;
+        const voiceLabel = `${sendAsOnce ? '[ONCE_VOICE] ' : ''}🎤 Voice Memo (0:${finalDur < 10 ? `0${finalDur}` : finalDur})`;
         const reader = new FileReader();
         reader.readAsDataURL(audioBlob);
         reader.onloadend = () => {
@@ -652,10 +855,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             conversation.id,
             currentUserId,
             currentUserName || 'User',
-            '🎤 Voice Memo',
+            voiceLabel,
             base64Audio,
-            'audio'
+            'audio',
+            undefined,
+            finalDur
           );
+          setIsOneTimeVoice(false);
+          isOneTimeVoiceRef.current = false;
         };
         stream.getTracks().forEach(t => t.stop());
       };
@@ -664,14 +871,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       setIsRecording(true);
       setRecordingSeconds(0);
       recordingTimerRef.current = setInterval(() => {
-        setRecordingSeconds(s => s + 1);
+        recordingSecondsRef.current += 1;
+        setRecordingSeconds(recordingSecondsRef.current);
       }, 1000);
     } catch (err) {
       console.warn('Microphone recording notice (simulating voice note):', err);
       setIsRecording(true);
       setRecordingSeconds(0);
       recordingTimerRef.current = setInterval(() => {
-        setRecordingSeconds(s => s + 1);
+        recordingSecondsRef.current += 1;
+        setRecordingSeconds(recordingSecondsRef.current);
       }, 1000);
     }
   };
@@ -685,18 +894,24 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     } else {
-      const finalSec = recordingSeconds || 5;
+      const finalSec = Math.max(1, recordingSecondsRef.current || recordingSeconds || 5);
+      const sendAsOnce = isOneTimeVoiceRef.current;
       chatStore.sendMessage(
         conversation.id,
         currentUserId,
         currentUserName || 'User',
-        `🎤 Voice Memo (0:${finalSec < 10 ? `0${finalSec}` : finalSec})`,
+        `${sendAsOnce ? '[ONCE_VOICE] ' : ''}🎤 Voice Memo (0:${finalSec < 10 ? `0${finalSec}` : finalSec})`,
         undefined,
-        'audio'
+        'audio',
+        undefined,
+        finalSec
       );
+      setIsOneTimeVoice(false);
+      isOneTimeVoiceRef.current = false;
     }
     setIsRecording(false);
     setRecordingSeconds(0);
+    recordingSecondsRef.current = 0;
     if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
   };
 
@@ -708,6 +923,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }
     setIsRecording(false);
     setRecordingSeconds(0);
+    recordingSecondsRef.current = 0;
+    setIsOneTimeVoice(false);
+    isOneTimeVoiceRef.current = false;
     if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
   };
 
@@ -788,10 +1006,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] relative select-none transition-colors">
       {/* Top Header: Contact Details, Live Net Status, and Encrypted Badge */}
-      <div className="py-2.5 px-3 sm:px-4 bg-[var(--bg-sidebar)] border-b border-[var(--accent-border)] flex items-center justify-between gap-2 relative z-30 shrink-0 shadow-sm">
+      <div className="py-2 px-2 sm:px-4 bg-[var(--bg-sidebar)] border-b border-[var(--accent-border)] flex items-center justify-between gap-1.5 sm:gap-2 relative z-30 shrink-0 shadow-sm">
         <div
           onClick={() => setIsContactInfoOpen(true)}
-          className="flex items-center gap-2.5 sm:gap-3 cursor-pointer group flex-1 min-w-0"
+          className="flex items-center gap-1.5 sm:gap-3 cursor-pointer group flex-1 min-w-0"
           title="Click to view Contact Profile & Info"
         >
           {onCloseMobileChat && (
@@ -802,10 +1020,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 onCloseMobileChat();
               }}
               aria-label="Back to conversations"
-              className="md:hidden min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] shadow-sm shrink-0"
+              className="md:hidden w-8 h-8 flex items-center justify-center rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] shadow-sm shrink-0"
               title="Back to conversations"
             >
-              <ArrowLeft className="w-4 h-4" />
+              <ArrowLeft className="w-3.5 h-3.5" />
             </button>
           )}
 
@@ -819,12 +1037,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 photoURL: chatAvatar || null,
                 bio: visibleBio,
                 isOnline: isContactOnline,
+                lastSeen: contactLastSeen,
                 showOnlineStatus: allowOnline,
                 photoHiddenByPrivacy: !allowPhoto,
-                bioHiddenByPrivacy: !allowBio
+                bioHiddenByPrivacy: !allowBio,
+                isPermanentOwner: isTargetPermanentOwner
               });
             }}
-            className="w-10 h-10 rounded-full bg-neutral-200 dark:bg-neutral-900 border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-sm shrink-0 overflow-hidden shadow-sm hover:scale-105 hover:border-[var(--accent-primary)] transition-all cursor-pointer"
+            className="w-8 h-8 sm:w-10 sm:h-10 rounded-full bg-neutral-200 dark:bg-neutral-900 border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] font-bold text-xs sm:text-sm shrink-0 overflow-hidden shadow-sm hover:scale-105 hover:border-[var(--accent-primary)] transition-all cursor-pointer"
             title="View Profile Photo & Bio"
           >
             {chatAvatar ? (
@@ -835,49 +1055,67 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           </button>
 
           <div className="flex flex-col text-left min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <h2 className="text-sm font-bold text-[var(--text-main)] tracking-wide truncate group-hover:text-[var(--accent-primary)] transition-colors">
+            <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
+              <h2 className="text-[13px] sm:text-sm font-bold text-[var(--text-main)] tracking-wide truncate group-hover:text-[var(--accent-primary)] transition-colors">
                 {chatTitle}
               </h2>
-              <span className="text-[10px] font-mono text-[var(--accent-primary)] truncate shrink-0 max-w-[90px] sm:max-w-[140px]">
+              {isSelfChat && (
+                <span className="px-1.5 py-[1px] rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[8.5px] font-bold text-[var(--accent-primary)] uppercase tracking-wider shrink-0">
+                  You
+                </span>
+              )}
+              {isTargetPermanentOwner && <OwnerBadge compact />}
+              <span className="text-[9.5px] sm:text-[10px] font-mono text-[var(--accent-primary)] truncate shrink-0 max-w-[70px] sm:max-w-[130px]">
                 @{chatUsername}
               </span>
               {conversation.isBlocked && (
-                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/40 uppercase tracking-wider shrink-0">
+                <span className="px-1.5 py-0.5 rounded-full text-[8.5px] sm:text-[9px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/40 uppercase tracking-wider shrink-0">
                   Blocked
                 </span>
               )}
             </div>
             {/* Live Online / Offline status & Bio snippet */}
-            <div className="flex items-center gap-1.5 text-[10px] min-w-0">
-              {allowOnline && (
-                <span className="flex items-center gap-1 font-mono shrink-0">
-                  <span className={`w-2 h-2 rounded-full ${isContactOnline ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
-                  <span className={isContactOnline ? 'text-emerald-500 dark:text-emerald-400 font-semibold' : 'text-neutral-500 font-medium'}>
-                    {isContactOnline ? 'Online' : 'Offline'}
-                  </span>
+            <div className="flex items-center gap-1 sm:gap-1.5 text-[9.5px] sm:text-[10px] min-w-0">
+              {isSelfChat ? (
+                <span className="text-[var(--accent-primary)] font-medium truncate">
+                  Message yourself · Personal Cloud
                 </span>
-              )}
-              {allowOnline && visibleBio && <span className="text-neutral-500 shrink-0">·</span>}
-              {visibleBio ? (
+              ) : allowOnline ? (
+                <span
+                  className="flex items-center gap-1 font-mono shrink-0"
+                  title={isContactOnline ? 'Online' : offlineFullLabel}
+                >
+                  <span className={`w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full shrink-0 ${isContactOnline ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
+                  {isContactOnline ? (
+                    <span className="text-emerald-500 dark:text-emerald-400 font-semibold">Online</span>
+                  ) : (
+                    <span className="text-neutral-500 font-medium">
+                      <span className="sm:hidden">{offlineCompactLabel}</span>
+                      <span className="hidden sm:inline">{offlineFullLabel}</span>
+                    </span>
+                  )}
+                </span>
+              ) : null}
+              {!isSelfChat && allowOnline && visibleBio && <span className="text-neutral-500 shrink-0">·</span>}
+              {!isSelfChat && (visibleBio ? (
                 <span className="text-[var(--text-muted)] truncate">{visibleBio}</span>
               ) : !allowOnline ? (
                 <span className="text-neutral-500 font-mono truncate">Privacy active</span>
-              ) : null}
+              ) : null)}
             </div>
           </div>
         </div>
 
         {/* Header Right: Encrypted Badge + In-Chat 3-Dot Menu (Wallpaper, Clear Chat, Block, Mute, Info) */}
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setIsContactInfoOpen(true)}
             aria-label="Contact info & encryption"
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center gap-1.5 px-2.5 sm:px-3 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-xs font-mono text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:gold-glow-sm transition-all shadow-sm cursor-pointer"
+            className="w-8 h-8 sm:w-auto sm:min-w-[40px] sm:min-h-[40px] flex items-center justify-center gap-1.5 sm:px-3 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-xs font-mono text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:gold-glow-sm transition-all shadow-sm cursor-pointer"
             title="Encrypted Conversation"
           >
-            <ShieldCheck className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            <ShieldCheck className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Encrypted</span>
           </button>
 
@@ -887,14 +1125,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               onClick={() => setIsChatMenuOpen(prev => !prev)}
               aria-label="Chat options menu"
               aria-expanded={isChatMenuOpen}
-              className={`min-w-[40px] min-h-[40px] rounded-xl border flex items-center justify-center transition-all shadow-sm cursor-pointer ${
+              className={`w-8 h-8 sm:min-w-[40px] sm:min-h-[40px] rounded-xl border flex items-center justify-center transition-all shadow-sm cursor-pointer ${
                 isChatMenuOpen
                   ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)]'
                   : 'bg-[var(--bg-card)] border-[var(--accent-border)] text-[var(--text-main)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]'
               }`}
               title="Chat Options (Wallpaper, Clear Chat, Block)"
             >
-              <MoreVertical className="w-4 h-4" />
+              <MoreVertical className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             </button>
 
             {isChatMenuOpen && (
@@ -1007,10 +1245,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         )}
 
         {/* Messages Scroll Area */}
-        <div className="relative z-10 flex-1 min-h-0 overflow-y-auto p-4 space-y-3.5 chat-scroll-area">
+        <div className="relative z-10 flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-4 space-y-2.5 sm:space-y-3.5 chat-scroll-area">
           {/* Encryption Safety Banner */}
-          <div className="max-w-md mx-auto my-1 p-2.5 rounded-xl bg-amber-500/15 backdrop-blur-sm border border-amber-500/25 text-center">
-            <p className="text-[10px] text-amber-500 dark:text-amber-400 flex items-center justify-center gap-1.5 font-mono">
+          <div className="max-w-md mx-auto my-0.5 p-2 sm:p-2.5 rounded-xl bg-amber-500/15 backdrop-blur-sm border border-amber-500/25 text-center">
+            <p className="text-[9.5px] sm:text-[10px] text-amber-500 dark:text-amber-400 flex items-center justify-center gap-1.5 font-mono">
               <Lock className="w-3 h-3 shrink-0" />
               <span>Messages and voice memos are end-to-end encrypted. No one outside of this chat can read or listen to them.</span>
             </p>
@@ -1036,7 +1274,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 {/* Quote Reply preview if present */}
                 {msg.replyToText && !isMsgDeleted && (
                   <div
-                    className={`text-[11px] px-3 py-1 rounded-t-xl max-w-[85%] sm:max-w-sm truncate italic border-x border-t ${
+                    className={`text-[10.5px] sm:text-[11px] px-2.5 sm:px-3 py-1 rounded-t-xl max-w-[82%] sm:max-w-sm truncate italic border-x border-t ${
                       isOwn
                         ? 'bg-[var(--accent-surface)] text-[var(--accent-primary)] border-[var(--accent-border)]'
                         : 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--accent-border)]'
@@ -1048,10 +1286,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
                 {/* Message Bubble (transparent/borderless for pure stickers) */}
                 <div
-                  className={`relative max-w-[88%] sm:max-w-md lg:max-w-lg xl:max-w-xl text-[13px] leading-relaxed ${
+                  className={`relative max-w-[84%] sm:max-w-md lg:max-w-lg xl:max-w-xl text-[12.5px] sm:text-[13px] leading-snug sm:leading-relaxed ${
                     isFloatingSticker
                       ? 'p-1 bg-transparent'
-                      : `p-3 rounded-2xl shadow-md ${
+                      : `p-2 sm:p-3 rounded-2xl shadow-md ${
                           isMsgDeleted
                             ? 'bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] italic rounded-2xl'
                             : isOwn
@@ -1130,15 +1368,42 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       )}
 
                       {/* Voice Memo Player */}
-                      {msg.mediaType === 'audio' && (
-                        <div className="mb-1">
-                          <VoiceNoteBubble
-                            mediaUrl={msg.mediaUrl}
-                            duration={msg.audioDuration || 7}
-                            isOwn={isOwn}
-                          />
-                        </div>
-                      )}
+                      {msg.mediaType === 'audio' && (() => {
+                        const isOnceVoiceMsg = trimmedText.startsWith('[ONCE_VOICE]');
+                        const consumed = isOnceVoiceMsg
+                          ? chatStore.isOneTimeVoiceConsumed(msg.id, currentUserId, msg.reactions)
+                          : false;
+                        const wasStartedPreviously = isOnceVoiceMsg && !isOwn
+                          ? chatStore.wasOneTimeVoiceStarted(msg.id, currentUserId)
+                          : false;
+                        const listenedByPeer =
+                          isOnceVoiceMsg &&
+                          Boolean(
+                            msg.reactions &&
+                              Object.keys(msg.reactions).some(
+                                k => k.startsWith('__once_') && k !== `__once_${msg.senderId}`
+                              )
+                          );
+                        return (
+                          <div className="mb-1">
+                            <VoiceNoteBubble
+                              mediaUrl={consumed || wasStartedPreviously ? undefined : msg.mediaUrl}
+                              duration={msg.audioDuration || 7}
+                              isOwn={isOwn}
+                              isOneTime={isOnceVoiceMsg}
+                              isConsumed={consumed}
+                              wasStartedPreviously={wasStartedPreviously}
+                              recipientListened={listenedByPeer}
+                              onStartOnce={() => {
+                                chatStore.markOneTimeVoiceStarted(msg.id, currentUserId);
+                              }}
+                              onConsumeOnce={() => {
+                                chatStore.consumeOneTimeVoice(conversation.id, msg.id, currentUserId);
+                              }}
+                            />
+                          </div>
+                        );
+                      })()}
 
                       {/* Text or Live Emoji Content */}
                       {msg.mediaType !== 'audio' && (() => {
@@ -1199,27 +1464,33 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   })()}
                 </div>
 
-                {/* Reactions badge */}
-                {msg.reactions && Object.keys(msg.reactions).length > 0 && (
-                  <div className="absolute -bottom-2.5 right-2 flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--accent-border)] text-[10px] shadow-sm">
-                    {Array.from(new Set(Object.values(msg.reactions))).map((emoji, idx) => (
-                      <span key={idx}>{emoji}</span>
-                    ))}
-                    <span className="text-[9px] text-neutral-400 font-mono ml-0.5">
-                      {Object.keys(msg.reactions).length}
-                    </span>
-                  </div>
-                )}
+                {/* Reactions badge (ignores internal __once_ playback flags) */}
+                {msg.reactions && (() => {
+                  const visibleReactions = Object.entries(msg.reactions).filter(
+                    ([k]) => !k.startsWith('__once_')
+                  );
+                  if (visibleReactions.length === 0) return null;
+                  return (
+                    <div className="absolute -bottom-2.5 right-2 flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--accent-border)] text-[10px] shadow-sm">
+                      {Array.from(new Set(visibleReactions.map(([, emoji]) => emoji))).map((emoji, idx) => (
+                        <span key={idx}>{emoji}</span>
+                      ))}
+                      <span className="text-[9px] text-neutral-400 font-mono ml-0.5">
+                        {visibleReactions.length}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Message Actions: Always accessible on touchscreens, hover-reveal on desktop */}
-              <div className="opacity-90 md:opacity-0 md:group-hover:opacity-100 flex items-center gap-1.5 mt-1.5 transition-opacity">
+              <div className="opacity-90 md:opacity-0 md:group-hover:opacity-100 flex items-center gap-1 sm:gap-1.5 mt-1 sm:mt-1.5 transition-opacity">
                 {!isMsgDeleted && (
                   <>
                     <button
                       type="button"
                       onClick={() => handleReaction(msg.id, '❤️')}
-                      className="min-w-[32px] min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-xs shadow-sm flex items-center justify-center"
+                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-[11px] sm:text-xs shadow-sm flex items-center justify-center"
                       title="Heart"
                     >
                       ❤️
@@ -1227,7 +1498,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                     <button
                       type="button"
                       onClick={() => handleReaction(msg.id, '👍')}
-                      className="min-w-[32px] min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-xs shadow-sm flex items-center justify-center"
+                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-[11px] sm:text-xs shadow-sm flex items-center justify-center"
                       title="Like"
                     >
                       👍
@@ -1235,30 +1506,39 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                     <button
                       type="button"
                       onClick={() => handleReaction(msg.id, '🔥')}
-                      className="min-w-[32px] min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-xs shadow-sm flex items-center justify-center"
+                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-[11px] sm:text-xs shadow-sm flex items-center justify-center"
                       title="Fire"
                     >
                       🔥
                     </button>
                     <button
                       type="button"
+                      onClick={() => setReactionPickerMessageId(msg.id)}
+                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform shadow-sm flex items-center justify-center cursor-pointer"
+                      title="More Emoji Reactions"
+                      aria-label="Choose any emoji reaction"
+                    >
+                      <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setReplyingTo(msg)}
-                      className="min-w-[32px] min-h-[32px] p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-primary)] shadow-sm transition-all flex items-center justify-center"
+                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] p-1 sm:p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-primary)] shadow-sm transition-all flex items-center justify-center"
                       title="Reply"
                     >
-                      <CornerUpLeft className="w-3.5 h-3.5" />
+                      <CornerUpLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                     </button>
-                    {isOwn && (
+                    {isOwn && msg.mediaType !== 'audio' && (
                       <button
                         type="button"
                         onClick={() => {
                           setEditingMessage(msg);
                           setInputText(msg.text);
                         }}
-                        className="min-w-[32px] min-h-[32px] p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--text-main)] hover:border-[var(--accent-primary)] shadow-sm transition-all flex items-center justify-center"
+                        className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] p-1 sm:p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--text-main)] hover:border-[var(--accent-primary)] shadow-sm transition-all flex items-center justify-center"
                         title="Edit"
                       >
-                        <Edit2 className="w-3.5 h-3.5" />
+                        <Edit2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                       </button>
                     )}
                   </>
@@ -1428,7 +1708,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       ) : (
         <form
           onSubmit={handleSendMessage}
-          className="px-2.5 sm:px-3 pt-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))] bg-[var(--bg-sidebar)] border-t border-[var(--accent-border)] flex items-center gap-1.5 sm:gap-2 shrink-0 shadow-lg"
+          className="px-2 sm:px-3 pt-2 pb-[max(0.55rem,env(safe-area-inset-bottom))] bg-[var(--bg-sidebar)] border-t border-[var(--accent-border)] flex items-end gap-1.5 sm:gap-2 shrink-0 shadow-lg"
         >
           {/* Hidden File Input */}
           <input
@@ -1439,88 +1719,128 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             className="hidden"
           />
 
-          {/* Media Attachment Button */}
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="min-w-[40px] min-h-[40px] p-2 sm:p-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:gold-glow-sm shadow-sm transition-all flex items-center justify-center shrink-0 cursor-pointer"
-            title="Send Photo / File"
-          >
-            <Paperclip className="w-4 h-4 stroke-[2]" />
-          </button>
+          {!isRecording && (
+            <>
+              {/* Media Attachment Button */}
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:gold-glow-sm shadow-sm transition-all flex items-center justify-center shrink-0 cursor-pointer"
+                title="Send Photo / Video"
+              >
+                <Paperclip className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2]" />
+              </button>
 
-          {/* Emoji & Stickers Keyboard Button */}
-          <button
-            type="button"
-            onClick={() => setShowEmojiPicker(!showEmojiPicker)}
-            className="min-w-[40px] min-h-[40px] p-2 sm:p-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:gold-glow-sm shadow-sm transition-all flex items-center justify-center shrink-0 cursor-pointer"
-            title="Emojis & Stickers"
-          >
-            <Smile className="w-4 h-4 stroke-[2]" />
-          </button>
+              {/* Emoji & Stickers Keyboard Button */}
+              <button
+                type="button"
+                onClick={() => setShowEmojiPicker(!showEmojiPicker)}
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:gold-glow-sm shadow-sm transition-all flex items-center justify-center shrink-0 cursor-pointer"
+                title="Emojis & Stickers"
+              >
+                <Smile className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2]" />
+              </button>
+            </>
+          )}
 
-          {/* Voice Note Recording Bar or Text Input */}
+          {/* Voice Note Recording Bar (with 1x One-Time Toggle) OR Auto-Growing Multi-Line Message Textarea */}
           {isRecording ? (
-            <div className="flex-1 min-w-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-950/40 border border-amber-500/50 text-amber-300">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping shrink-0" />
-                <span className="text-xs font-mono font-semibold truncate">
+            <div className="flex-1 min-w-0 flex items-center justify-between gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-amber-950/40 border border-amber-500/50 text-amber-300">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping shrink-0" />
+                <span className="text-[11px] sm:text-xs font-mono font-semibold tabular-nums">
                   {Math.floor(recordingSeconds / 60)}:
                   {(recordingSeconds % 60).toString().padStart(2, '0')}
                 </span>
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                {/* 1x One-Time Voice Toggle */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !isOneTimeVoiceRef.current;
+                    isOneTimeVoiceRef.current = next;
+                    setIsOneTimeVoice(next);
+                  }}
+                  title="One-Time Voice Note (recipient can listen only once)"
+                  className={`h-8 px-2 rounded-lg text-[10.5px] font-mono font-bold flex items-center gap-1 border transition-all cursor-pointer ${
+                    isOneTimeVoice
+                      ? 'bg-[var(--accent-primary)] text-black border-[var(--accent-primary)] shadow-sm'
+                      : 'bg-black/40 text-amber-200 border-amber-500/40 hover:border-[var(--accent-primary)]'
+                  }`}
+                >
+                  <span className="w-3.5 h-3.5 rounded-full border border-current flex items-center justify-center text-[8.5px] leading-none">
+                    1
+                  </span>
+                  <span>{isOneTimeVoice ? 'Once ON' : '1x'}</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={cancelRecording}
-                  className="min-h-[34px] text-xs font-semibold text-neutral-300 hover:text-white px-2.5 py-1 rounded-xl border border-neutral-700 bg-neutral-900/60 hover:border-neutral-500 transition-colors shadow-sm cursor-pointer"
+                  title="Cancel recording"
+                  className="h-8 px-2 sm:px-2.5 text-[11px] font-semibold text-neutral-300 hover:text-white rounded-lg border border-neutral-700 bg-neutral-900/70 hover:border-neutral-500 transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
+
                 <button
                   type="button"
                   onClick={stopRecording}
-                  className="min-h-[34px] text-xs font-bold text-black bg-[var(--accent-primary)] px-3 py-1 rounded-xl hover:gold-glow-sm transition-all shadow-md cursor-pointer"
+                  className="h-8 px-2.5 sm:px-3 text-[11px] font-bold text-black bg-[var(--accent-primary)] rounded-lg hover:gold-glow-sm transition-all shadow-md flex items-center gap-1 cursor-pointer"
                 >
-                  Send Voice
+                  <Send className="w-3 h-3 stroke-[2.5]" />
+                  <span>Send</span>
                 </button>
               </div>
             </div>
           ) : (
-            <input
-              type="text"
+            <textarea
+              ref={messageTextareaRef}
+              rows={1}
               value={inputText}
               onChange={e => setInputText(e.target.value)}
+              onKeyDown={e => {
+                if (
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  typeof window !== 'undefined' &&
+                  window.innerWidth >= 768
+                ) {
+                  e.preventDefault();
+                  if (inputText.trim()) {
+                    handleSendMessage(e as any);
+                  }
+                }
+              }}
               placeholder="Type encrypted message..."
-              className="flex-1 min-w-0 min-h-[40px] px-3 sm:px-4 py-2 sm:py-2.5 text-base sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] placeholder-neutral-500 focus:outline-none transition-colors shadow-inner"
+              className="flex-1 min-w-0 min-h-[36px] max-h-[112px] px-2.5 sm:px-3.5 py-2 text-[13px] sm:text-xs leading-[1.35] rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] placeholder-neutral-500 focus:outline-none transition-colors shadow-inner resize-none overflow-y-auto"
             />
           )}
 
-          {/* Mic (Voice Note) or Send Button with Clear Design */}
-          {inputText.trim() ? (
-            <button
-              type="submit"
-              className="min-w-[40px] min-h-[40px] px-3 sm:px-4 py-2.5 rounded-xl gold-button-accent text-black font-bold hover:gold-glow-sm transition-all shadow-md flex items-center justify-center gap-1.5 text-xs uppercase tracking-wider shrink-0 cursor-pointer"
-              title="Send Message"
-            >
-              <Send className="w-4 h-4 stroke-[2.5]" />
-              <span className="hidden sm:inline">Send</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={isRecording ? stopRecording : startRecording}
-              className={`min-w-[40px] min-h-[40px] px-3 sm:px-3.5 py-2.5 rounded-xl transition-all shadow-md flex items-center justify-center gap-1.5 shrink-0 text-xs font-semibold cursor-pointer ${
-                isRecording
-                  ? 'bg-rose-600 text-white animate-pulse'
-                  : 'gold-button border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[var(--accent-primary)] hover:gold-glow-sm'
-              }`}
-              title={isRecording ? 'Click to Send Voice Note' : 'Click to Record Voice Note'}
-            >
-              <Mic className="w-4 h-4" />
-              <span className="hidden sm:inline">Voice</span>
-            </button>
+          {/* Mic (Voice Note) or Send Button */}
+          {!isRecording && (
+            inputText.trim() ? (
+              <button
+                type="submit"
+                className="h-8 sm:h-9 px-2.5 sm:px-3.5 rounded-xl gold-button-accent text-black font-bold hover:gold-glow-sm transition-all shadow-md flex items-center justify-center gap-1 text-[11px] sm:text-xs uppercase tracking-wider shrink-0 cursor-pointer"
+                title="Send Message"
+              >
+                <Send className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[2.5]" />
+                <span className="hidden sm:inline">Send</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={startRecording}
+                className="h-8 sm:h-9 px-2.5 sm:px-3 rounded-xl transition-all shadow-md flex items-center justify-center gap-1 shrink-0 text-[11px] sm:text-xs font-semibold cursor-pointer gold-button border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[var(--accent-primary)] hover:gold-glow-sm"
+                title="Tap to Record Voice Note (supports 1x One-Time)"
+              >
+                <Mic className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                <span className="hidden sm:inline">Voice</span>
+              </button>
+            )
           )}
         </form>
       )}
@@ -1559,9 +1879,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   photoURL: chatAvatar || null,
                   bio: visibleBio,
                   isOnline: isContactOnline,
+                  lastSeen: contactLastSeen,
                   showOnlineStatus: allowOnline,
                   photoHiddenByPrivacy: !allowPhoto,
-                  bioHiddenByPrivacy: !allowBio
+                  bioHiddenByPrivacy: !allowBio,
+                  isPermanentOwner: isTargetPermanentOwner
                 })
               }
               className="w-24 h-24 rounded-full bg-neutral-200 dark:bg-neutral-900 border-2 border-[var(--accent-border)] hover:border-[var(--accent-primary)] gold-glow flex items-center justify-center text-[var(--accent-primary)] font-bold text-3xl overflow-hidden shadow-lg hover:scale-105 transition-transform cursor-pointer"
@@ -1574,12 +1896,28 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               )}
             </button>
 
-            {/* Display Name & Username */}
-            <div>
-              <h2 className="text-base font-bold text-[var(--text-main)]">{chatTitle}</h2>
-              <p className="text-xs font-mono text-[var(--accent-primary)] font-semibold mt-0.5">
+            {/* Display Name & Username & Presence */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                <h2 className="text-base font-bold text-[var(--text-main)]">{chatTitle}</h2>
+                {isSelfChat && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold text-[var(--accent-primary)] uppercase">
+                    You
+                  </span>
+                )}
+                {isTargetPermanentOwner && <OwnerBadge showPermanent />}
+              </div>
+              <p className="text-xs font-mono text-[var(--accent-primary)] font-semibold">
                 @{chatUsername}
               </p>
+              {allowOnline && (
+                <p className="text-[11px] font-mono flex items-center justify-center gap-1.5 text-[var(--text-muted)]">
+                  <span className={`w-2 h-2 rounded-full shrink-0 ${isContactOnline ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
+                  <span className={isContactOnline ? 'text-emerald-500 dark:text-emerald-400 font-semibold' : ''}>
+                    {isContactOnline ? 'Online' : offlineFullLabel}
+                  </span>
+                </p>
+              )}
             </div>
 
             {/* Bio / About status */}
@@ -1587,7 +1925,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               <span className="text-[10px] uppercase font-bold text-[var(--text-muted)] tracking-wider">
                 About / Bio
               </span>
-              <p className={`text-xs font-medium leading-relaxed ${allowBio ? 'text-[var(--text-main)]' : 'text-[var(--text-muted)] italic'}`}>
+              <p className={`text-xs font-medium leading-relaxed whitespace-pre-wrap break-words ${allowBio ? 'text-[var(--text-main)]' : 'text-[var(--text-muted)] italic'}`}>
                 {chatBio}
               </p>
             </div>
@@ -1738,17 +2076,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       />
                     </div>
 
-                    <div className="flex-1 text-center sm:text-left space-y-1.5">
+                    <div className="flex-1 text-center sm:text-left space-y-1.5 min-w-0">
                       <div>
                         <h3 className="text-xs font-bold text-[var(--text-main)]">{myDisplayName}</h3>
                         <p className="text-[11px] font-mono text-[var(--accent-primary)]">@{myUsername}</p>
+                        {myBio && (
+                          <p className="text-[11px] text-[var(--text-muted)] mt-1 whitespace-pre-wrap break-words leading-relaxed">
+                            {myBio}
+                          </p>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-0.5">
                         <button
                           type="button"
                           onClick={() => dpUploadRef.current?.click()}
-                          className="py-1 px-2.5 rounded-lg gold-button text-[11px] font-semibold text-[var(--accent-primary)] hover:gold-glow-sm"
+                          className="min-h-[38px] py-1.5 px-3 rounded-lg gold-button text-[11px] font-semibold text-[var(--accent-primary)] hover:gold-glow-sm cursor-pointer"
                         >
                           Upload DP
                         </button>
@@ -1757,7 +2100,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                             <button
                               type="button"
                               onClick={() => setCropSourceUrl(myPhotoURL)}
-                              className="py-1 px-2.5 rounded-lg border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[11px] font-semibold text-[var(--text-main)] flex items-center gap-1 cursor-pointer"
+                              className="min-h-[38px] py-1.5 px-3 rounded-lg border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[11px] font-semibold text-[var(--text-main)] flex items-center gap-1 cursor-pointer"
                             >
                               <Crop className="w-3 h-3 text-[var(--accent-primary)]" />
                               <span>Crop DP</span>
@@ -1765,7 +2108,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                             <button
                               type="button"
                               onClick={() => setMyPhotoURL('')}
-                              className="py-1 px-2 rounded-lg border border-neutral-700 text-[11px] text-neutral-400 hover:text-rose-400 transition-colors cursor-pointer"
+                              className="min-h-[38px] py-1.5 px-2.5 rounded-lg border border-neutral-700 text-[11px] text-neutral-400 hover:text-rose-400 transition-colors cursor-pointer"
                             >
                               Remove
                             </button>
@@ -1844,15 +2187,15 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                           About / Bio Status (Changeable)
                         </label>
                         <span className="text-[10px] text-neutral-500 font-mono tabular-nums">
-                          {myBio.length}/80
+                          {myBio.length}/100
                         </span>
                       </div>
                       <textarea
                         rows={2}
-                        maxLength={80}
+                        maxLength={100}
                         value={myBio}
-                        onChange={e => setMyBio(e.target.value.slice(0, 80))}
-                        placeholder="Tell contacts about yourself (max 80 chars)..."
+                        onChange={e => setMyBio(e.target.value.slice(0, 100))}
+                        placeholder="Tell contacts about yourself (max 100 chars)..."
                         className="w-full px-3.5 py-2.5 sm:py-2 text-base sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
                       />
 
@@ -1864,7 +2207,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                             <button
                               key={idx}
                               type="button"
-                              onClick={() => setMyBio(preset.slice(0, 80))}
+                              onClick={() => setMyBio(preset.slice(0, 100))}
                               className={`py-1 px-2.5 rounded-lg text-[11px] sm:text-[10px] border transition-colors ${
                                 myBio === preset
                                   ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] font-semibold'
@@ -2189,6 +2532,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                             photoURL: chatAvatar || null,
                             bio: visibleBio,
                             isOnline: isContactOnline,
+                            lastSeen: contactLastSeen,
                             showOnlineStatus: allowOnline,
                             photoHiddenByPrivacy: !allowPhoto,
                             bioHiddenByPrivacy: !allowBio
@@ -2206,6 +2550,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       <div className="min-w-0">
                         <p className="text-xs font-bold text-[var(--text-main)] truncate">{chatTitle}</p>
                         <p className="text-[10px] font-mono text-[var(--accent-primary)]">@{chatUsername}</p>
+                        {allowOnline && (
+                          <p className="text-[10px] font-mono text-[var(--text-muted)]">
+                            {isContactOnline ? 'Online' : offlineFullLabel}
+                          </p>
+                        )}
                         <p className="text-[10px] text-[var(--text-muted)] truncate">{chatBio}</p>
                       </div>
                     </div>
@@ -2528,6 +2877,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         onConfirm={cropped => {
           setMyPhotoURL(cropped);
           setCropSourceUrl(null);
+          chatStore.saveUserProfile({ photoURL: cropped });
+          void updateUserProfile({ photoURL: cropped }).catch(() => {});
+          setProfileSavedNotice(true);
+          setTimeout(() => setProfileSavedNotice(false), 3000);
         }}
         onCancel={() => setCropSourceUrl(null)}
       />
@@ -2605,6 +2958,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             );
           }
         }}
+      />
+      <ReactionEmojiPicker
+        isOpen={Boolean(reactionPickerMessageId)}
+        onSelectEmoji={emoji => {
+          if (reactionPickerMessageId) {
+            handleReaction(reactionPickerMessageId, emoji);
+          }
+          setReactionPickerMessageId(null);
+        }}
+        onClose={() => setReactionPickerMessageId(null)}
       />
     </div>
   );

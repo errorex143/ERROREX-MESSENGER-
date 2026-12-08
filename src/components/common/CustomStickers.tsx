@@ -862,6 +862,9 @@ export function formatChatPreviewText(text?: string): string {
       return 'Video Sticker';
     }
   }
+  if (trimmed.startsWith('[ONCE_VOICE]')) {
+    return '① 1x Voice Memo';
+  }
   return text;
 }
 
