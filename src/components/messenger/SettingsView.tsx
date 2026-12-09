@@ -265,8 +265,8 @@ export const SettingsView: React.FC = () => {
   );
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors">
-      <div className="w-full max-w-4xl mx-auto flex flex-col min-w-0 pb-6">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-4 sm:pb-6 overflow-y-auto transition-colors">
+      <div className="w-full max-w-4xl mx-auto flex flex-col min-w-0 pb-2 sm:pb-4">
       {/* Header */}
       <div className="flex items-center justify-between gap-2 pb-2.5 sm:pb-4 border-b border-neutral-200 dark:border-white/5">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -332,9 +332,9 @@ export const SettingsView: React.FC = () => {
 
       {/* Tab 1: Appearance: 3 Mode Options + 14 Luxury Colors */}
       {activeTab === 'appearance' && (
-        <div className="mt-5 sm:mt-6 w-full space-y-5 sm:space-y-6">
+        <div className="mt-3.5 sm:mt-6 w-full space-y-3.5 sm:space-y-6">
           {/* Mode Selector: 3 Options (Dark, Light, System) */}
-          <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-3 shadow-sm">
+          <div className="p-3 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2.5 sm:space-y-3 shadow-sm">
             <div>
               <h2 className="text-xs font-bold text-[var(--text-main)] flex items-center gap-1.5">
                 <Sun className="w-4 h-4 text-[var(--accent-primary)]" />
@@ -385,7 +385,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           {/* Auto Color Change System: 10-minute automatic rotation across the website */}
-          <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+          <div className="p-3 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 shadow-sm">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
                 <RefreshCw className={`w-5 h-5 ${autoCycleEnabled ? 'animate-spin' : ''}`} style={{ animationDuration: '6s' }} />
@@ -481,7 +481,7 @@ export const SettingsView: React.FC = () => {
 
       {/* Tab 2: Privacy Rules */}
       {activeTab === 'privacy' && (
-        <div className="mt-5 sm:mt-6 w-full max-w-2xl space-y-4">
+        <div className="mt-3.5 sm:mt-6 w-full max-w-2xl space-y-3 sm:space-y-4">
           {privacySavedNotice && (
             <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-xs flex items-center gap-2">
               <Check className="w-4 h-4 text-emerald-400" />
@@ -490,18 +490,18 @@ export const SettingsView: React.FC = () => {
           )}
 
           {/* 1. Profile Photo (DP) Privacy */}
-          <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2.5 shadow-sm">
+          <div className="p-3 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2 sm:space-y-2.5 shadow-sm">
             <div>
               <h2 className="text-xs font-bold text-[var(--text-main)]">Profile Photo (DP) Privacy</h2>
               <p className="text-[11px] text-[var(--text-muted)]">Who can see your profile picture</p>
             </div>
-            <div className="flex gap-2">
+            <div className="flex gap-1.5 sm:gap-2">
               {(['everyone', 'contacts', 'nobody'] as const).map(option => (
                 <button
                   key={option}
                   type="button"
                   onClick={() => updatePrivacyField('profilePhoto', option)}
-                  className={`flex-1 py-2 text-xs font-medium rounded-xl border capitalize transition-colors cursor-pointer ${
+                  className={`flex-1 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium rounded-xl border capitalize transition-colors cursor-pointer ${
                     privacy.profilePhoto === option
                       ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold'
                       : 'border-neutral-300 dark:border-neutral-800 text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -514,18 +514,18 @@ export const SettingsView: React.FC = () => {
           </div>
 
           {/* 2. Bio / About Status Privacy */}
-          <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2.5 shadow-sm">
+          <div className="p-3 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2 sm:space-y-2.5 shadow-sm">
             <div>
               <h2 className="text-xs font-bold text-[var(--text-main)]">About / Bio Privacy</h2>
               <p className="text-[11px] text-[var(--text-muted)]">Who can view your status and bio information</p>
             </div>
-            <div className="flex gap-2">
+            <div className="flex gap-1.5 sm:gap-2">
               {(['everyone', 'contacts', 'nobody'] as const).map(option => (
                 <button
                   key={option}
                   type="button"
                   onClick={() => updatePrivacyField('bio', option)}
-                  className={`flex-1 py-2 text-xs font-medium rounded-xl border capitalize transition-colors cursor-pointer ${
+                  className={`flex-1 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium rounded-xl border capitalize transition-colors cursor-pointer ${
                     privacy.bio === option
                       ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold'
                       : 'border-neutral-300 dark:border-neutral-800 text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -538,18 +538,18 @@ export const SettingsView: React.FC = () => {
           </div>
 
           {/* 3. Last Seen & Online Presence */}
-          <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2.5 shadow-sm">
+          <div className="p-3 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2 sm:space-y-2.5 shadow-sm">
             <div>
               <h2 className="text-xs font-bold text-[var(--text-main)]">Last Seen & Online Presence</h2>
               <p className="text-[11px] text-[var(--text-muted)]">Control visibility of your active online indicator</p>
             </div>
-            <div className="flex gap-2">
+            <div className="flex gap-1.5 sm:gap-2">
               {(['everyone', 'contacts', 'nobody'] as const).map(option => (
                 <button
                   key={option}
                   type="button"
                   onClick={() => updatePrivacyField('lastSeen', option)}
-                  className={`flex-1 py-2 text-xs font-medium rounded-xl border capitalize transition-colors cursor-pointer ${
+                  className={`flex-1 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium rounded-xl border capitalize transition-colors cursor-pointer ${
                     privacy.lastSeen === option
                       ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] font-bold'
                       : 'border-neutral-300 dark:border-neutral-800 text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -562,7 +562,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           {/* 4. Read Receipts */}
-          <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex items-center justify-between gap-3 shadow-sm">
+          <div className="p-3 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex items-center justify-between gap-3 shadow-sm">
             <div className="min-w-0">
               <h2 className="text-xs font-bold text-[var(--text-main)]">Read Receipts (Blue Ticks)</h2>
               <p className="text-[11px] text-[var(--text-muted)]">
@@ -591,9 +591,9 @@ export const SettingsView: React.FC = () => {
 
       {/* Tab 3: PROFILE IDENTITY */}
       {activeTab === 'profile' && (
-        <div className="mt-5 sm:mt-6 w-full max-w-2xl space-y-4">
+        <div className="mt-3.5 sm:mt-6 w-full max-w-2xl space-y-3 sm:space-y-4">
           {/* Sovereign Profile Identity Header */}
-          <div className="p-4 rounded-2xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex flex-wrap items-center justify-between gap-2 shadow-sm">
+          <div className="p-3 sm:p-4 rounded-2xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex flex-wrap items-center justify-between gap-2 shadow-sm">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-[var(--accent-primary)] to-[var(--accent-secondary)] text-black flex items-center justify-center font-bold text-lg shadow-md">
                 👑
@@ -714,7 +714,7 @@ export const SettingsView: React.FC = () => {
               </div>
             </div>
 
-            <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-4 shadow-sm">
+            <div className="p-3.5 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-3 sm:space-y-4 shadow-sm">
               {/* Display Name */}
               <div>
                 <label className="block text-xs font-semibold text-[var(--text-main)] mb-1">
@@ -812,8 +812,8 @@ export const SettingsView: React.FC = () => {
 
       {/* Tab 4: Secret 8-Digit PIN & Account Security */}
       {activeTab === 'pin' && (
-        <div className="mt-5 sm:mt-6 w-full max-w-2xl space-y-5">
-          <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-4 shadow-sm">
+        <div className="mt-3.5 sm:mt-6 w-full max-w-2xl space-y-3.5 sm:space-y-5">
+          <div className="p-3.5 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-3 sm:space-y-4 shadow-sm">
             <div>
               <h2 className="text-sm font-bold text-[var(--text-main)]">Change Secret 8-Digit PIN</h2>
               <p className="text-xs text-[var(--text-muted)] mt-1">
@@ -891,7 +891,7 @@ export const SettingsView: React.FC = () => {
             </form>
           </div>
 
-          <div className="p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-4 shadow-sm">
+          <div className="p-3.5 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-3 sm:space-y-4 shadow-sm">
             <div>
               <h2 className="text-xs font-bold text-[var(--text-main)]">Change Account Password</h2>
               <p className="text-[11px] text-[var(--text-muted)]">

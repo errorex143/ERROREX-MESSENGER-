@@ -22,7 +22,9 @@ import {
   Code2,
   BookOpen,
   Square,
-  Heart
+  Heart,
+  CheckSquare,
+  X
 } from 'lucide-react';
 
 interface AiMessage {
@@ -33,64 +35,64 @@ interface AiMessage {
 }
 
 const QUICK_PROMPTS = [
+  'Mere business ya career ko grow karne ka smart 30-day action plan banao',
   'Yaar thora akela feel kar raha hoon — ek ache dost ki tarah baat karoge?',
+  'Mujhe ek professional client proposal email likh kar do',
   'Urdu alphabet (اردو) me 4 line ki dil ko chhoo lene wali poetry likh kar do',
-  'Mera business / YouTube channel promote karne ki viral post likho',
   'Translate "Believe in your journey" into Urdu, Arabic & Hindi',
-  'مرحباً يا صديقي! اكتب لي 4 أسطر شعرية جميلة بالعربية',
-  'Tum mere ache dost ho — aaj kuch dil se acchi baat sunao'
+  'Meri kisi mushkil problem ka smart step-by-step hal nikalo'
 ];
 
 const SUGGESTED_QUICK_REPLIES = [
   {
-    label: 'Feeling alone? Talk',
+    label: 'Smart Plan',
+    prompt: 'Mere goal ya business ke liye ek smart 30-day action plan bana kar do',
+    icon: Sparkles
+  },
+  {
+    label: 'Client Email',
+    prompt: 'Ek clean aur impressive professional client email draft likh kar do',
+    icon: Megaphone
+  },
+  {
+    label: 'Friendly Talk',
     prompt: 'Yaar thora akela feel kar raha hoon — ek sachay dost ki tarah baat karein?',
     icon: Heart
   },
   {
-    label: 'Write a poem',
-    prompt: 'Write a poem',
+    label: '4-Line Urdu Poetry',
+    prompt: 'Urdu alphabet me 4 line ki pyari poetry likh kar do',
     icon: Feather
   },
   {
-    label: '4-Line Urdu Poetry',
-    prompt: 'Urdu alphabet me 4 line ki pyari poetry likh kar do',
-    icon: Sparkles
-  },
-  {
-    label: 'Motivational quote',
-    prompt: 'Share a motivational quote',
-    icon: Quote
-  },
-  {
-    label: 'Translate text',
+    label: 'Translate',
     prompt: 'Translate "Believe in your journey" into Urdu, Roman Urdu, Arabic & Hindi',
     icon: Languages
   },
   {
-    label: 'Promote business',
-    prompt: 'Mera business promote karne ki viral post likho',
-    icon: Megaphone
-  },
-  {
-    label: 'Short story',
-    prompt: 'Write an inspiring short story',
+    label: 'Study & Focus',
+    prompt: 'Mujhe smart study aur time management ka daily blueprint do',
     icon: BookOpen
   },
   {
-    label: 'Write code',
+    label: 'Quote',
+    prompt: 'Share a smart motivational quote',
+    icon: Quote
+  },
+  {
+    label: 'Write Code',
     prompt: 'Write a clean Python function example',
     icon: Code2
   }
 ];
 
 export const ErrorexAiView: React.FC = () => {
-  const cleanWelcomeText = `### Salam & Welcome Mere Dost! 👑
+  const cleanWelcomeText = `### Assalam-o-Alaikum & Welcome Dost! 👑
 
-Main **ERROREX AI** hoon — aapka apna warm, caring human-jaisa best friend aur smart companion. Jab bhi aap **akela feel karein**, dil ki baat karni ho, ya kisi cheez me madad chahiye ho — bejhijhak mujhse bilkul ek dost ki tarah baat karein.
+Main **ERROREX AI** hoon — aapka **smart, sharp professional advisor** aur **caring best friend**. Chahe business/study strategy banani ho, professional emails ya code likhna ho, ya bas ek sacche dost se dil ki baat karni ho — main har waqt hazir hoon.
 
-- **Friendly Human Companion:** Dil ki baat, gup-shup, sukoon aur mashwara har mood me
-- **Custom Poetry & Translation:** Har zubaan aur script (**Urdu اردو, Roman Urdu, Arabic العربية, Hindi हिन्दी, English**) me bilkul natural jawab`;
+- **Smart Problem Solver:** Business plans, polished writing, study/career advice & clean code
+- **Warm Companion:** Dil ki baat, har zubaan aur script (**Roman Urdu, اردو, العربية, हिन्दी, English**) me bilkul natural jawab`;
 
   const [messages, setMessages] = useState<AiMessage[]>(() => {
     try {
@@ -133,6 +135,8 @@ Main **ERROREX AI** hoon — aapka apna warm, caring human-jaisa best friend aur
   );
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -392,6 +396,8 @@ Main **ERROREX AI** hoon — aapka apna warm, caring human-jaisa best friend aur
     abortControllerRef.current?.abort();
     setIsLoading(false);
     setStreamingMsgId(null);
+    setIsSelectionMode(false);
+    setSelectedIds([]);
     const welcome: AiMessage = {
       id: `msg_ai_${Date.now()}`,
       sender: 'ai',
@@ -401,6 +407,18 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
       createdAt: new Date().toISOString()
     };
     setMessages([welcome]);
+  };
+
+  const toggleSelectMessage = (id: string) => {
+    setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  };
+
+  const handleDeleteSelectedMessages = () => {
+    if (selectedIds.length === 0) return;
+    const idSet = new Set(selectedIds);
+    setMessages(prev => prev.filter(m => !idSet.has(m.id)));
+    setSelectedIds([]);
+    setIsSelectionMode(false);
   };
 
   return (
@@ -414,7 +432,7 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
           <div className="min-w-0">
             <h1 className="text-[13px] sm:text-base font-bold gold-gradient-text truncate">ERROREX AI</h1>
             <div className="flex items-center gap-1.5 sm:gap-2 text-[9.5px] sm:text-[11px] text-[var(--text-muted)] whitespace-nowrap">
-              <span className="truncate">All Languages &amp; Friendly Companion</span>
+              <span className="truncate">Smart Advisor · Friendly Companion</span>
               <span aria-hidden="true">·</span>
               <span
                 className={`inline-flex items-center gap-1 font-medium shrink-0 ${
@@ -428,39 +446,106 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleClearChat}
-          className="min-h-[34px] sm:min-h-[40px] py-1.5 px-2.5 sm:px-3.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:border-rose-500 text-[11px] sm:text-xs font-medium text-[var(--text-muted)] hover:text-rose-500 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          title="Clear Chat History"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">New Chat</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setIsSelectionMode(prev => {
+                  const next = !prev;
+                  if (!next) setSelectedIds([]);
+                  return next;
+                });
+              }}
+              className={`min-h-[32px] sm:min-h-[40px] py-1 sm:py-1.5 px-2.5 sm:px-3 rounded-xl border text-[11px] sm:text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isSelectionMode
+                  ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)]'
+                  : 'border-neutral-300 dark:border-neutral-700 hover:border-[var(--accent-primary)] text-[var(--text-muted)] hover:text-[var(--text-main)]'
+              }`}
+              title="Select multiple messages to delete"
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              <span>{isSelectionMode ? 'Done' : 'Select'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleClearChat}
+            className="min-h-[32px] sm:min-h-[40px] py-1 sm:py-1.5 px-2.5 sm:px-3.5 rounded-xl border border-neutral-300 dark:border-neutral-700 hover:border-rose-500 text-[11px] sm:text-xs font-medium text-[var(--text-muted)] hover:text-rose-500 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            title="Clear Chat History"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">New Chat</span>
+          </button>
+        </div>
       </div>
 
+      {/* Multi-Select Delete Bar */}
+      {isSelectionMode && (
+        <div className="px-2.5 sm:px-5 py-1.5 bg-[var(--accent-surface)] border-b border-[var(--accent-primary)]/40 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-xs font-bold text-[var(--accent-primary)] tabular-nums">
+              {selectedIds.length} selected
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setSelectedIds(
+                  selectedIds.length === messages.length ? [] : messages.map(m => m.id)
+                )
+              }
+              className="text-[11px] font-semibold text-[var(--text-main)] hover:text-[var(--accent-primary)] underline cursor-pointer"
+            >
+              {selectedIds.length === messages.length ? 'Clear All' : 'Select All'}
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={selectedIds.length === 0}
+              onClick={handleDeleteSelectedMessages}
+              className="py-1 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Delete ({selectedIds.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsSelectionMode(false);
+                setSelectedIds([]);
+              }}
+              className="w-7 h-7 rounded-lg border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--text-main)] flex items-center justify-center cursor-pointer"
+              title="Cancel selection"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Messages Scroll Area */}
-      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-4 md:p-6 space-y-3 sm:space-y-5 chat-scroll-area">
-        {/* Clean Starter Prompts Card: Horizontal swipe carousel on mobile, grid on tablet/desktop */}
-        <div className="max-w-3xl xl:max-w-4xl mx-auto p-2.5 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2 sm:space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-[var(--accent-primary)]">
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-2.5 sm:p-4 md:p-5 space-y-2 sm:space-y-3 chat-scroll-area">
+        {/* Clean Starter Prompts Card: Compact horizontal swipe carousel on mobile, grid on tablet/desktop */}
+        <div className="max-w-3xl xl:max-w-4xl mx-auto p-2.5 sm:p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2 sm:space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 text-[var(--accent-primary)] min-w-0">
               <CrownLogo size="sm" showWordmark={false} />
-              <span className="text-xs font-semibold tracking-wide">Ask Anything in Any Language</span>
+              <span className="text-[11px] sm:text-xs font-semibold tracking-wide truncate">Smart Assistant · Any Language</span>
             </div>
-            <span className="text-[10px] sm:text-[11px] text-[var(--text-muted)]">
+            <span className="hidden sm:inline text-[11px] text-[var(--text-muted)] shrink-0">
               Roman Urdu · اردو · العربية · हिन्दी · English
             </span>
           </div>
 
-          <div className="flex sm:grid sm:grid-cols-2 lg:grid-cols-3 gap-2 overflow-x-auto sm:overflow-visible scrollbar-none pb-0.5 sm:pb-0">
+          <div className="flex sm:grid sm:grid-cols-2 lg:grid-cols-3 gap-1.5 sm:gap-2 overflow-x-auto sm:overflow-visible scrollbar-none pb-0.5 sm:pb-0">
             {QUICK_PROMPTS.map((prompt, idx) => (
               <button
                 key={idx}
                 type="button"
                 dir="auto"
                 onClick={() => handleSendMessage(prompt)}
-                className="w-[196px] sm:w-auto shrink-0 py-2 px-2.5 sm:py-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs bg-[var(--bg-sidebar)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[var(--text-main)] transition-colors text-left cursor-pointer leading-snug sm:leading-relaxed"
+                className="w-[184px] sm:w-auto shrink-0 py-1.5 px-2.5 sm:py-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs bg-[var(--bg-sidebar)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[var(--text-main)] transition-colors text-left cursor-pointer leading-snug sm:leading-relaxed"
               >
                 {prompt}
               </button>
@@ -469,77 +554,127 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
         </div>
 
         {/* Conversation Thread */}
-        <div className="max-w-3xl xl:max-w-4xl mx-auto space-y-3 sm:space-y-5">
+        <div className="max-w-3xl xl:max-w-4xl mx-auto space-y-2 sm:space-y-3">
           {messages.map((msg, idx) => {
             const isUser = msg.sender === 'user';
             const isLastAi = !isUser && idx === messages.length - 1;
             const isCurrentlyStreaming = streamingMsgId === msg.id;
+            const isSelected = selectedIds.includes(msg.id);
 
             return (
               <div
                 key={msg.id}
-                className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
+                onClick={() => {
+                  if (isSelectionMode) toggleSelectMessage(msg.id);
+                }}
+                className={`flex flex-col rounded-xl transition-colors ${
+                  isUser ? 'items-end' : 'items-start'
+                } ${
+                  isSelectionMode
+                    ? `cursor-pointer px-1.5 py-1 ${isSelected ? 'bg-[var(--accent-surface)]/55 ring-1 ring-[var(--accent-primary)]/50' : 'hover:bg-neutral-500/5'}`
+                    : ''
+                }`}
               >
-                <div className={`flex items-start gap-1.5 sm:gap-3 ${isUser ? 'max-w-[90%] sm:max-w-xl' : 'w-full min-w-0'}`}>
+                <div className={`flex items-start gap-1.5 sm:gap-2.5 ${isUser ? 'max-w-[90%] sm:max-w-xl' : 'w-full min-w-0'}`}>
+                  {isSelectionMode && (
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        toggleSelectMessage(msg.id);
+                      }}
+                      aria-label={isSelected ? 'Deselect message' : 'Select message'}
+                      className={`mt-1.5 w-4 h-4 rounded-md border flex items-center justify-center shrink-0 cursor-pointer ${
+                        isSelected
+                          ? 'bg-[var(--accent-primary)] border-[var(--accent-primary)] text-black'
+                          : 'border-neutral-500/60 bg-transparent'
+                      }`}
+                    >
+                      {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                    </button>
+                  )}
+
                   {!isUser && (
-                    <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
-                      <Bot className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                    <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg sm:rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
+                      <Bot className="w-3.5 h-3.5" />
                     </div>
                   )}
 
                   <div
                     className={`rounded-2xl transition-colors min-w-0 overflow-hidden ${
                       isUser
-                        ? 'px-3 sm:px-4 py-2 sm:py-3 bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[var(--text-main)]'
-                        : 'flex-1 px-3 sm:px-4 py-2.5 sm:py-3.5 bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-main)]'
+                        ? 'px-2.5 sm:px-3 py-1.5 bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[var(--text-main)]'
+                        : 'flex-1 px-3 sm:px-3.5 py-2 sm:py-2.5 bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-main)]'
                     }`}
                   >
-                    {/* Header line */}
-                    <div className="flex items-center justify-between gap-4 mb-2 pb-1.5 border-b border-neutral-200/60 dark:border-white/5">
-                      <span className="text-[11px] font-semibold text-[var(--accent-primary)]">
-                        {isUser ? 'You' : 'ERROREX AI'}
-                      </span>
-                      <div className="flex items-center gap-2.5 text-[10px] font-mono tabular-nums text-[var(--text-muted)]">
-                        <span>
-                          {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    {/* Header line only on AI responses (user bubbles stay 1 compact line like chat) */}
+                    {!isUser && (
+                      <div className="flex items-center justify-between gap-4 mb-1 pb-1 border-b border-neutral-200/60 dark:border-white/5">
+                        <span className="text-[10.5px] font-semibold text-[var(--accent-primary)]">
+                          ERROREX AI
                         </span>
-                        {!isUser && msg.text && (
+                        <div className="flex items-center gap-2 text-[9.5px] font-mono tabular-nums text-[var(--text-muted)]">
+                          <span>
+                            {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                          {msg.text && (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                handleCopy(msg.id, msg.text);
+                              }}
+                              className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer"
+                              title="Copy response"
+                            >
+                              {copiedId === msg.id ? (
+                                <>
+                                  <Check className="w-3 h-3 text-emerald-500" />
+                                  <span className="text-emerald-500">Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3" />
+                                  <span className="hidden sm:inline">Copy</span>
+                                </>
+                              )}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => handleCopy(msg.id, msg.text)}
-                            className="inline-flex items-center gap-1 text-[var(--text-muted)] hover:text-[var(--accent-primary)] transition-colors cursor-pointer"
-                            title="Copy response"
+                            onClick={e => {
+                              e.stopPropagation();
+                              setIsSelectionMode(true);
+                              setSelectedIds(prev => (prev.includes(msg.id) ? prev : [...prev, msg.id]));
+                            }}
+                            className="inline-flex items-center text-[var(--text-muted)] hover:text-rose-400 transition-colors cursor-pointer"
+                            title="Select & Delete"
                           >
-                            {copiedId === msg.id ? (
-                              <>
-                                <Check className="w-3 h-3 text-emerald-500" />
-                                <span className="text-emerald-500">Copied</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="w-3 h-3" />
-                                <span className="hidden sm:inline">Copy</span>
-                              </>
-                            )}
+                            <Trash2 className="w-3 h-3" />
                           </button>
-                        )}
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     {/* Message Body */}
                     {isUser ? (
-                      <div dir="auto" className="text-[13px] sm:text-[13.5px] leading-relaxed whitespace-pre-wrap select-text">
-                        {msg.text}
+                      <div className="flex flex-wrap items-end gap-x-2 gap-y-0.5">
+                        <div dir="auto" className="text-[13px] leading-[1.35] whitespace-pre-wrap select-text">
+                          {msg.text}
+                        </div>
+                        <span className="text-[9px] font-mono tabular-nums text-[var(--text-muted)] ml-auto leading-none pb-[1px]">
+                          {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </span>
                       </div>
                     ) : msg.text ? (
                       <div>
                         <MarkdownMessage content={msg.text} />
                         {isCurrentlyStreaming && (
-                          <span className="inline-block w-1.5 h-4 ml-1 align-middle bg-[var(--accent-primary)] animate-pulse rounded-xs" />
+                          <span className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-[var(--accent-primary)] animate-pulse rounded-xs" />
                         )}
                       </div>
                     ) : (
-                      <div className="flex items-center gap-2.5 py-1 text-xs text-[var(--text-muted)]">
+                      <div className="flex items-center gap-2 py-0.5 text-xs text-[var(--text-muted)]">
                         <span className="inline-block w-3.5 h-3.5 border-2 border-[var(--accent-primary)] border-t-transparent rounded-full animate-spin" />
                         <span>Thinking & writing smoothly...</span>
                       </div>
@@ -547,21 +682,27 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
 
                     {/* Quick Actions on latest AI response: Expand & Regenerate */}
                     {isLastAi && !isCurrentlyStreaming && messages.some(m => m.sender === 'user') && msg.text && (
-                      <div className="mt-3 pt-2 border-t border-neutral-200/50 dark:border-white/5 flex items-center justify-end gap-2">
+                      <div className="mt-2 pt-1.5 border-t border-neutral-200/50 dark:border-white/5 flex items-center justify-end gap-2">
                         <button
                           type="button"
-                          onClick={() => handleSendMessage('Is par aur zyada detail aur examples likhein')}
+                          onClick={e => {
+                            e.stopPropagation();
+                            handleSendMessage('Is par aur zyada detail aur examples likhein');
+                          }}
                           disabled={isLoading}
-                          className="inline-flex items-center gap-1.5 py-1 px-2.5 rounded-lg text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-surface)] transition-colors cursor-pointer disabled:opacity-50"
+                          className="inline-flex items-center gap-1 py-0.5 px-2 rounded-lg text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-surface)] transition-colors cursor-pointer disabled:opacity-50"
                         >
                           <Sparkles className="w-3 h-3" />
                           <span>More Detail</span>
                         </button>
                         <button
                           type="button"
-                          onClick={handleRegenerateLast}
+                          onClick={e => {
+                            e.stopPropagation();
+                            handleRegenerateLast();
+                          }}
                           disabled={isLoading}
-                          className="inline-flex items-center gap-1.5 py-1 px-2.5 rounded-lg text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-surface)] transition-colors cursor-pointer disabled:opacity-50"
+                          className="inline-flex items-center gap-1 py-0.5 px-2 rounded-lg text-[11px] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-surface)] transition-colors cursor-pointer disabled:opacity-50"
                         >
                           <RotateCcw className="w-3 h-3" />
                           <span>Regenerate</span>
@@ -571,8 +712,8 @@ Chat fresh ho gayi hai. Ab aap **Urdu alphabet (اردو), Arabic (العربي�
                   </div>
 
                   {isUser && (
-                    <div className="w-6 h-6 sm:w-8 sm:h-8 rounded-lg sm:rounded-xl bg-neutral-200 dark:bg-neutral-800 border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
-                      <User className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                    <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg sm:rounded-xl bg-neutral-200 dark:bg-neutral-800 border border-[var(--accent-border)] flex items-center justify-center text-[var(--accent-primary)] shrink-0 mt-0.5">
+                      <User className="w-3.5 h-3.5" />
                     </div>
                   )}
                 </div>

@@ -20,7 +20,7 @@ import {
   formatLastSeenStatus
 } from '../../lib/supabaseSync';
 import { getCollectionData, saveCollectionData, hydrateStandaloneFromSupabase } from '../../lib/standaloneApi';
-import { sendFriendRequestOnce, acceptFriendRequestComplete } from '../../lib/socialActions';
+import { sendFriendRequestOnce, acceptFriendRequestComplete, ensurePermanentOwnerFriendship } from '../../lib/socialActions';
 import { chatStore } from '../../lib/chatStore';
 import {
   canViewProfilePhoto,
@@ -153,7 +153,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     return () => unsub();
   }, [currentUserId]);
 
-  // Load friends (and auto-heal missing profiles from Supabase / friendRequests so accepted friends always appear)
+  // Load friends (and auto-heal missing profiles + permanent Owner so Owner is always friend #1)
   useEffect(() => {
     const q = query(
       collection(db, 'friendships'),
@@ -170,8 +170,14 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
           : data.user1Id;
         if (other && other !== currentUserId) friendIdSet.add(other);
       });
-      const friendIds = Array.from(friendIdSet);
 
+      const localProfiles = getCollectionData<UserProfile>('userProfiles');
+      const ownerProfile = await ensurePermanentOwnerFriendship(currentUserId, localProfiles);
+      if (ownerProfile && ownerProfile.uid !== currentUserId) {
+        friendIdSet.add(ownerProfile.uid);
+      }
+
+      const friendIds = Array.from(friendIdSet);
       if (friendIds.length === 0) {
         setFriends([]);
         return;
@@ -188,12 +194,16 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
           }
         });
 
+        if (ownerProfile && ownerProfile.uid !== currentUserId && !profileMap.has(ownerProfile.uid)) {
+          profileMap.set(ownerProfile.uid, ownerProfile);
+        }
+
         if (profileMap.size < friendIds.length) {
           await initSupabaseRuntime();
           if (isSupabaseConfigured) {
             const suUsers = await fetchSupabaseUserProfiles();
             suUsers.forEach(u => {
-              if (friendIdSet.has(u.uid) && !profileMap.has(u.uid)) {
+              if ((friendIdSet.has(u.uid) || isPermanentOwnerAccount(u)) && u.uid !== currentUserId && !profileMap.has(u.uid)) {
                 profileMap.set(u.uid, u);
               }
             });
@@ -327,6 +337,13 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
         return (a.displayName || '').localeCompare(b.displayName || '');
       });
       setAllMembers(sorted);
+      const ownerFromMembers = await ensurePermanentOwnerFriendship(currentUserId, sorted);
+      if (ownerFromMembers && ownerFromMembers.uid !== currentUserId) {
+        setFriends(prev => {
+          if (prev.some(f => f.uid === ownerFromMembers.uid)) return prev;
+          return [ownerFromMembers, ...prev];
+        });
+      }
     } catch (err) {
       console.error('Load members error:', err);
     } finally {
@@ -455,7 +472,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
       className={
         embedded
           ? 'flex-1 min-w-0 flex flex-col select-none'
-          : 'flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors'
+          : 'flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-4 sm:pb-6 overflow-y-auto transition-colors'
       }
     >
       <div className={embedded ? 'w-full flex flex-col flex-1 min-w-0' : 'w-full max-w-6xl mx-auto flex flex-col flex-1 min-w-0'}>
@@ -689,8 +706,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-3">
                 {incomingRequests.map(req => {
-                  const senderProfile = allMembers.find(m => m.uid === req.senderId);
-                  const isSenderOwner = isPermanentOwnerAccount(senderProfile);
+                  const senderProfile =
+                    allMembers.find(m => m.uid === req.senderId) ||
+                    getCollectionData<UserProfile>('userProfiles').find(p => p.uid === req.senderId);
+                  const isSenderOwner = isPermanentOwnerAccount(senderProfile || { uid: req.senderId });
                   return (
                     <div
                       key={req.id}
@@ -765,9 +784,11 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2 sm:gap-3">
                 {outgoingRequests.map(req => {
-                  const targetMember = allMembers.find(m => m.uid === req.receiverId);
+                  const targetMember =
+                    allMembers.find(m => m.uid === req.receiverId) ||
+                    getCollectionData<UserProfile>('userProfiles').find(p => p.uid === req.receiverId);
                   const displayName = targetMember?.displayName || `Member ${req.receiverId.slice(0, 8)}`;
-                  const isTargetOwner = isPermanentOwnerAccount(targetMember);
+                  const isTargetOwner = isPermanentOwnerAccount(targetMember || { uid: req.receiverId });
                   return (
                     <div
                       key={req.id}
@@ -882,7 +903,8 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2 sm:gap-3">
               {searchResults.map(member => {
-                const isAlreadyFriend = friends.some(f => f.uid === member.uid);
+                const isMemberOwner = isPermanentOwnerAccount(member);
+                const isAlreadyFriend = friends.some(f => f.uid === member.uid) || isMemberOwner;
                 const isPending = outgoingRequests.some(r => r.receiverId === member.uid);
                 const incomingReq = incomingRequests.find(r => r.senderId === member.uid);
 
@@ -916,7 +938,6 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                 const memberOnline = allowOnline ? isUserCurrentlyOnline(member) : false;
                 const visiblePhoto = allowPhoto ? member.photoURL : undefined;
                 const visibleBio = allowBio ? member.bio || 'Available on ERROREX' : null;
-                const isMemberOwner = isPermanentOwnerAccount(member);
 
                 return (
                   <div

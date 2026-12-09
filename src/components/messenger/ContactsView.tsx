@@ -286,7 +286,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   };
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-4 sm:pb-6 overflow-y-auto transition-colors">
       <div className="w-full max-w-6xl mx-auto flex flex-col flex-1 min-w-0">
       {/* Unified Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 sm:gap-4 pb-2.5 sm:pb-4 border-b border-neutral-200 dark:border-white/5">
@@ -477,7 +477,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 const visiblePhoto = allowPhoto ? (matchedProfile?.photoURL || contact.photoURL) : undefined;
                 const visibleBio = allowBio ? (matchedProfile?.bio || contact.bio || 'Encrypted contact') : null;
 
-                const isAlreadyFriend = matchedProfile
+                const isAlreadyFriend = isContactOwner
+                  ? true
+                  : matchedProfile
                   ? friendshipsList.some(f => {
                       const pair = Array.isArray(f.users) ? f.users : [f.user1Id, f.user2Id];
                       return pair.includes(currentUserId) && pair.includes(matchedProfile.uid);

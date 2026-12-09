@@ -22,7 +22,7 @@ const FACTUAL_QUERY_REGEX =
   /\b(what is|what are|what was|what were|who is|who was|who invented|who discovered|who founded|when was|when did|where is|where are|why is|why are|why do|why does|how does|how do|how many|how much|how far|how tall|which is|capital of|population of|president of|prime minister of|currency of|founder of|explain|history of|biography|define|meaning of|difference between|tell me about|kya hai|kya hota|kya hoti|kon hai|kaun hai|kaun tha|kyun hota|kaise hota|kab hua|kahan hai|bare me|baare me|history)\b|[?؟]$/i;
 
 const COMPLEX_REASONING_REGEX =
-  /\b(python|javascript|typescript|react|sql|algorithm|debug|architecture|prove|calculus|physics|derive|code|function|component|error|bug|optimize|api|database|schema)\b/i;
+  /\b(python|javascript|typescript|react|sql|algorithm|debug|architecture|prove|calculus|physics|derive|code|function|component|error|bug|optimize|api|database|schema|strategy|business\s*plan|roadmap|compare|comparison|pros\s+and\s+cons|decision|analyze|analysis|summarize|summary|career|interview|budget|proposal|research|explain\s+why|step\s+by\s+step|plan)\b/i;
 
 const EMOTIONAL_OR_COMPANION_REGEX =
   /(alone|lonely|akela|akeli|akely|tanha|tanhai|koi nahi|koi nhi|someone to talk|talk to me|baat kro|baat karo|friend banoge|friend bnogy|mere dost|sad|udaas|udas|pareshan|bored|stress|tension|hurt|dil bhari|dil toota|mood off|mood kharab|rona|ro rahi|ro raha|crying|empty|miss someone|feeling down|low feel|اکیلا|اکیلی|تنہا|تنہائی|اداس|وحيد|حزين|अकेला|अकेली|तन्हा|उदास)/i;

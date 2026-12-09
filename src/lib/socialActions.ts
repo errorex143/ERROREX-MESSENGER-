@@ -2,12 +2,91 @@ import { FriendRequest, Friendship, UserProfile } from '../types';
 import { getCollectionData, saveCollectionData } from './standaloneApi';
 import {
   generateUUID,
+  getDeterministicFriendshipId,
+  isLegacyTestAccount,
   upsertSupabaseFriendRequest,
   resolvePairSupabaseFriendRequests,
   upsertSupabaseFriendship
 } from './supabaseSync';
+import { isPermanentOwnerAccount } from './privacyUtils';
 import { chatStore } from './chatStore';
 import { triggerPushNotificationForUsers } from './notifications';
+
+let lastEnsuredOwnerKey = '';
+
+export async function ensurePermanentOwnerFriendship(
+  currentUserId: string,
+  candidateProfiles?: UserProfile[]
+): Promise<UserProfile | null> {
+  if (!currentUserId) return null;
+  const profiles =
+    Array.isArray(candidateProfiles) && candidateProfiles.length > 0
+      ? candidateProfiles
+      : getCollectionData<UserProfile>('userProfiles');
+
+  const ownerProfile = profiles.find(
+    p =>
+      p &&
+      p.uid &&
+      !isLegacyTestAccount(p.uid, p.username, p.displayName) &&
+      isPermanentOwnerAccount(p)
+  );
+
+  if (!ownerProfile || ownerProfile.uid === currentUserId) {
+    return ownerProfile || null;
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('errorex_permanent_owner_uid', ownerProfile.uid);
+    }
+  } catch {
+    // quiet
+  }
+
+  const pairKey = `${currentUserId}::${ownerProfile.uid}`;
+  const friendships = getCollectionData<Friendship>('friendships');
+  const existingFriendship = friendships.find(f => {
+    const pair = Array.isArray(f.users) ? f.users : [f.user1Id, f.user2Id];
+    return pair.includes(currentUserId) && pair.includes(ownerProfile.uid);
+  });
+
+  if (!existingFriendship) {
+    const nowIso = new Date().toISOString();
+    const sortedPair = [ownerProfile.uid, currentUserId].sort();
+    const ownerFriendship: Friendship = {
+      id: getDeterministicFriendshipId(ownerProfile.uid, currentUserId),
+      user1Id: sortedPair[0],
+      user2Id: sortedPair[1],
+      users: sortedPair,
+      createdAt: nowIso
+    };
+    saveCollectionData('friendships', [...friendships, ownerFriendship]);
+    upsertSupabaseFriendship(ownerFriendship).catch(() => {});
+  } else if (lastEnsuredOwnerKey !== pairKey) {
+    upsertSupabaseFriendship(existingFriendship).catch(() => {});
+  }
+
+  lastEnsuredOwnerKey = pairKey;
+
+  if (ownerProfile.username) {
+    const existingContacts = chatStore.getContacts();
+    const cleanOwnerUsername = ownerProfile.username.replace(/^@/, '').toLowerCase();
+    const inContacts = existingContacts.some(
+      c => c.id === ownerProfile.uid || c.username?.toLowerCase() === cleanOwnerUsername
+    );
+    if (!inContacts) {
+      chatStore.addContact({
+        name: ownerProfile.displayName || 'ERROREX',
+        username: cleanOwnerUsername,
+        bio: ownerProfile.bio || 'Official ERROREX Owner',
+        photoURL: ownerProfile.photoURL || undefined
+      });
+    }
+  }
+
+  return ownerProfile;
+}
 
 export async function acceptFriendRequestComplete(
   req: FriendRequest,
@@ -49,7 +128,7 @@ export async function acceptFriendRequestComplete(
 
   if (!friendship) {
     friendship = {
-      id: generateUUID(),
+      id: getDeterministicFriendshipId(sortedPair[0], sortedPair[1]),
       user1Id: sortedPair[0],
       user2Id: sortedPair[1],
       users: sortedPair,
@@ -123,6 +202,12 @@ export async function sendFriendRequestOnce(params: {
   const { senderId, senderName, senderUsername, senderPhoto, receiverUser } = params;
   const receiverId = receiverUser.uid;
   if (!senderId || !receiverId || senderId === receiverId) {
+    return { outcome: 'already_friends' };
+  }
+
+  // Permanent ERROREX Owner is automatically friends with everyone
+  if (isPermanentOwnerAccount(receiverUser)) {
+    await ensurePermanentOwnerFriendship(senderId, [receiverUser]);
     return { outcome: 'already_friends' };
   }
 

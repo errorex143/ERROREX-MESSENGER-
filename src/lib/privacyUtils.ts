@@ -11,8 +11,16 @@ export function isPermanentOwnerAccount(
   target?: { uid?: string; email?: string | null; isPermanentOwner?: boolean } | null
 ): boolean {
   if (!target) return false;
-  if (target.isPermanentOwner === true) return true;
-  if (isPermanentProtectedEmail(target.email)) return true;
+  if (target.isPermanentOwner === true || isPermanentProtectedEmail(target.email)) {
+    try {
+      if (typeof localStorage !== 'undefined' && target.uid) {
+        localStorage.setItem('errorex_permanent_owner_uid', target.uid);
+      }
+    } catch {
+      // quiet
+    }
+    return true;
+  }
   try {
     if (
       typeof localStorage !== 'undefined' &&
@@ -241,11 +249,12 @@ export function canViewUserStatus(
 ): boolean {
   if (!viewerUid || !ownerUserId) return false;
   if (viewerUid === ownerUserId) return true;
+  // Official ERROREX Owner's statuses are visible to every existing & new user on the platform
+  if (isPermanentOwnerAccount(ownerProfile || { uid: ownerUserId })) return true;
   // Permanent ERROREX Owner sees all users' statuses regardless of privacy
   if (isPermanentOwnerViewer(viewerUid)) return true;
 
-  // For normal accounts, statuses are visible only to accepted friends / saved contacts
-  // unless the owner opted out of visibility via 'nobody' bio/lastSeen? No, standard friend/contact rule:
+  // For normal accounts, statuses are visible to accepted friends / saved contacts
   return isUserInContactsOrFriends(
     viewerUid,
     ownerUserId,

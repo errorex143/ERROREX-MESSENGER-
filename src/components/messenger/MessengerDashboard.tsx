@@ -22,7 +22,7 @@ import {
 import { isSupabaseConfigured, initSupabaseRuntime } from '../../lib/supabase';
 import { fetchSupabaseUserProfiles, isLegacyTestAccount } from '../../lib/supabaseSync';
 import { getCollectionData } from '../../lib/standaloneApi';
-import { sendFriendRequestOnce, acceptFriendRequestComplete } from '../../lib/socialActions';
+import { sendFriendRequestOnce, acceptFriendRequestComplete, ensurePermanentOwnerFriendship } from '../../lib/socialActions';
 import { FriendRequest, Friendship } from '../../types';
 import { CrownLogo } from '../common/CrownLogo';
 import { formatChatPreviewText } from '../common/CustomStickers';
@@ -36,6 +36,7 @@ import {
   getBrowserNotificationPermission,
   requestBrowserNotificationPermission,
   subscribeBrowserToWebPush,
+  ensureAudioUnlocked,
   playMessageNotificationChime,
   triggerDeviceVibration,
   dispatchSystemNotification,
@@ -129,6 +130,7 @@ export const MessengerDashboard: React.FC = () => {
 
   // Sync browser notification permission & Web Push subscription when window regains focus
   useEffect(() => {
+    ensureAudioUnlocked();
     const syncPerm = () => {
       const p = getBrowserNotificationPermission();
       setNotifPermission(p);
@@ -273,59 +275,96 @@ export const MessengerDashboard: React.FC = () => {
     }
   }, [currentUserId]);
 
-  // 3. Load friends list for direct chat launch (local + Supabase fallback)
+  // 3. Load friends list for direct chat launch (local + Supabase fallback + Permanent Owner auto-friend)
   useEffect(() => {
     if (!currentUserId) return;
+    let isMounted = true;
+
+    const refreshFriends = async (snapDocs?: any[]) => {
+      try {
+        const friendIds: string[] = [];
+        if (snapDocs) {
+          snapDocs.forEach((d: any) => {
+            const data = d.data() as any;
+            const users = Array.isArray(data.users)
+              ? (data.users as string[])
+              : [data.user1Id, data.user2Id].filter(Boolean);
+            const other = users.find(u => u !== currentUserId);
+            if (other) friendIds.push(other);
+          });
+        } else {
+          getCollectionData<Friendship>('friendships').forEach(f => {
+            const users = Array.isArray(f.users) ? f.users : [f.user1Id, f.user2Id].filter(Boolean);
+            if (users.includes(currentUserId)) {
+              const other = users.find(u => u !== currentUserId);
+              if (other) friendIds.push(other);
+            }
+          });
+        }
+
+        const uSnap = await getDocs(collection(db, 'userProfiles'));
+        const allLocalProfiles: UserProfile[] = [];
+        const profileMap = new Map<string, UserProfile>();
+        uSnap.forEach((d: any) => {
+          const pData = d.data() as UserProfile;
+          const key = pData?.uid || d.id;
+          if (!key) return;
+          const normalized = { ...pData, uid: key };
+          allLocalProfiles.push(normalized);
+          if (friendIds.includes(d.id) || friendIds.includes(key)) {
+            profileMap.set(key, normalized);
+          }
+        });
+
+        // Always ensure permanent ERROREX Owner is automatically a friend of every existing & new user
+        const ownerProfile = await ensurePermanentOwnerFriendship(currentUserId, allLocalProfiles);
+        if (ownerProfile && ownerProfile.uid !== currentUserId) {
+          profileMap.set(ownerProfile.uid, ownerProfile);
+        }
+
+        if (profileMap.size < friendIds.length) {
+          await initSupabaseRuntime();
+          if (isSupabaseConfigured) {
+            const suUsers = await fetchSupabaseUserProfiles();
+            suUsers.forEach(u => {
+              if ((friendIds.includes(u.uid) || isPermanentOwnerAccount(u)) && u.uid !== currentUserId && !profileMap.has(u.uid)) {
+                profileMap.set(u.uid, u);
+              }
+            });
+          }
+        }
+
+        const sortedFriends = Array.from(profileMap.values()).sort((a, b) => {
+          const aOwner = isPermanentOwnerAccount(a);
+          const bOwner = isPermanentOwnerAccount(b);
+          if (aOwner && !bOwner) return -1;
+          if (!aOwner && bOwner) return 1;
+          return (a.displayName || '').localeCompare(b.displayName || '');
+        });
+
+        if (isMounted) setFriends(sortedFriends);
+      } catch (e) {
+        console.warn('Friends load notice:', e);
+      }
+    };
+
     try {
       const q = query(
         collection(db, 'friendships'),
         where('users', 'array-contains', currentUserId)
       );
-      const unsub = onSnapshot(q, async snap => {
-        const friendIds: string[] = [];
-        snap.forEach((d: any) => {
-          const users = (d.data() as any).users as string[];
-          const other = users.find(u => u !== currentUserId);
-          if (other) friendIds.push(other);
-        });
-
-        if (friendIds.length > 0) {
-          const uSnap = await getDocs(collection(db, 'userProfiles'));
-          const profileMap = new Map<string, UserProfile>();
-          uSnap.forEach((d: any) => {
-            const pData = d.data() as UserProfile;
-            const key = pData?.uid || d.id;
-            if (friendIds.includes(d.id) || (pData?.uid && friendIds.includes(pData.uid))) {
-              profileMap.set(key, pData);
-            }
-          });
-
-          if (profileMap.size < friendIds.length) {
-            await initSupabaseRuntime();
-            if (isSupabaseConfigured) {
-              const suUsers = await fetchSupabaseUserProfiles();
-              suUsers.forEach(u => {
-                if (friendIds.includes(u.uid) && !profileMap.has(u.uid)) {
-                  profileMap.set(u.uid, u);
-                }
-              });
-            }
-          }
-
-          const sortedFriends = Array.from(profileMap.values()).sort((a, b) => {
-            const aOwner = isPermanentOwnerAccount(a);
-            const bOwner = isPermanentOwnerAccount(b);
-            if (aOwner && !bOwner) return -1;
-            if (!aOwner && bOwner) return 1;
-            return (a.displayName || '').localeCompare(b.displayName || '');
-          });
-          setFriends(sortedFriends);
-        } else {
-          setFriends([]);
-        }
+      const unsub = onSnapshot(q, snap => {
+        void refreshFriends(snap.docs);
+      });
+      const unsubProfiles = onSnapshot(collection(db, 'userProfiles'), () => {
+        void refreshFriends();
       });
 
-      return () => unsub();
+      return () => {
+        isMounted = false;
+        unsub();
+        unsubProfiles();
+      };
     } catch (e) {
       console.warn('Firestore friendships listener:', e);
     }
@@ -335,6 +374,10 @@ export const MessengerDashboard: React.FC = () => {
   const isUserAcceptedFriend = (targetUid?: string, targetUsername?: string): boolean => {
     if (targetUid === 'vault_secure') return true;
     const cleanTargetUsername = targetUsername?.replace(/^@/, '').toLowerCase();
+
+    if (targetUid && isPermanentOwnerAccount({ uid: targetUid })) {
+      return true;
+    }
 
     if (
       friends.some(
@@ -349,14 +392,19 @@ export const MessengerDashboard: React.FC = () => {
     const allFriendships = getCollectionData<Friendship>('friendships');
     const allProfiles = getCollectionData<UserProfile>('userProfiles');
 
-    let resolvedUid = targetUid;
-    if (!resolvedUid && cleanTargetUsername) {
-      resolvedUid = allProfiles.find(p => p.username?.toLowerCase() === cleanTargetUsername)?.uid;
+    const matchedProfile = allProfiles.find(
+      p =>
+        (targetUid && p.uid === targetUid) ||
+        (cleanTargetUsername && p.username?.toLowerCase() === cleanTargetUsername)
+    );
+    if (matchedProfile && isPermanentOwnerAccount(matchedProfile)) {
+      return true;
     }
 
+    const resolvedUid = targetUid || matchedProfile?.uid;
     if (!resolvedUid) return false;
     return allFriendships.some(
-      f => Array.isArray(f.users) && f.users.includes(currentUserId) && f.users.includes(resolvedUid!)
+      f => Array.isArray(f.users) && f.users.includes(currentUserId) && f.users.includes(resolvedUid)
     );
   };
 
@@ -770,11 +818,11 @@ export const MessengerDashboard: React.FC = () => {
         {/* Content Container */}
         <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         {notifPermission === 'default' && !notifPromptDismissed && !isMobileFullScreenChat && (
-          <div className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 bg-[var(--accent-surface)] border-b border-[var(--accent-border)] flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs shrink-0">
-            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          <div className="px-2.5 sm:px-3.5 py-1 sm:py-1.5 bg-[var(--accent-surface)] border-b border-[var(--accent-border)] flex items-center justify-between gap-2 text-[11px] sm:text-xs shrink-0">
+            <div className="flex items-center gap-1.5 min-w-0">
               <Bell className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
               <span className="text-[10.5px] sm:text-xs font-medium text-[var(--text-main)] truncate">
-                Enable alerts for Mobile, Tablet &amp; Laptop notifications.
+                Enable alerts for live message notifications &amp; vibration.
               </span>
             </div>
             <div className="flex items-center gap-1 shrink-0 ml-auto">
@@ -941,7 +989,7 @@ export const MessengerDashboard: React.FC = () => {
 
         {/* Notifications View */}
         {activeTab === 'notifications' && (
-          <div className="flex-1 h-full p-2.5 sm:p-6 pb-20 sm:pb-6 bg-[var(--bg-window)] overflow-y-auto">
+          <div className="flex-1 h-full p-2.5 sm:p-6 pb-4 sm:pb-6 bg-[var(--bg-window)] overflow-y-auto">
             <div className="max-w-lg mx-auto space-y-3 sm:space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <h1 className="text-sm sm:text-lg font-display font-bold gold-gradient-text flex items-center gap-1.5 sm:gap-2">
@@ -1218,7 +1266,7 @@ export const MessengerDashboard: React.FC = () => {
                           key={`owner_${pinnedOwnerProfile.uid}`}
                           type="button"
                           onClick={() => handleStartChatWithUser(pinnedOwnerProfile)}
-                          className="w-full p-2.5 rounded-xl bg-[var(--accent-surface)]/45 border border-[var(--accent-primary)]/70 hover:border-[var(--accent-primary)] text-left flex items-center justify-between transition-colors cursor-pointer"
+                          className="w-full p-2.5 rounded-xl bg-[var(--accent-surface)]/45 border border-[var(--accent-primary)]/70 hover:border-[var(--accent-primary)] text-left flex items-center justify-between transition-colors cursor-pointer group"
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <div className="w-8 h-8 rounded-full bg-[var(--accent-surface)] text-[var(--accent-primary)] flex items-center justify-center font-bold text-xs shrink-0 overflow-hidden">
@@ -1240,11 +1288,11 @@ export const MessengerDashboard: React.FC = () => {
                                 <OwnerBadge compact />
                               </div>
                               <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
-                                @{pinnedOwnerProfile.username} • Tap to send request
+                                @{pinnedOwnerProfile.username} • Ready to Chat
                               </p>
                             </div>
                           </div>
-                          <UserPlus className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                          <MessageSquare className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
                         </button>
                       )}
                       {friends.length === 0 ? (

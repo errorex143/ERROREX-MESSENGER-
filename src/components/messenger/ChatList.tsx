@@ -62,17 +62,20 @@ export const ChatList: React.FC<ChatListProps> = ({
     getCollectionData('userProfiles') as UserProfile[]
   );
   const [, setPresenceTick] = useState(0);
+  const [, setTypingTick] = useState(0);
 
-  // Subscribe to live userProfiles presence + refresh tick so stale lastSeen flips offline
+  // Subscribe to live userProfiles presence + typing state + refresh tick so stale lastSeen flips offline
   useEffect(() => {
     const unsub = onSnapshot(collection(db, 'userProfiles'), snap => {
       const list: UserProfile[] = [];
       snap.forEach((d: any) => list.push(d.data() as UserProfile));
       setDirectoryProfiles(list);
     });
+    const unsubTyping = chatStore.subscribeTyping(() => setTypingTick(t => t + 1));
     const tick = setInterval(() => setPresenceTick(t => t + 1), 20000);
     return () => {
       unsub();
+      unsubTyping();
       clearInterval(tick);
     };
   }, []);
@@ -392,7 +395,7 @@ export const ChatList: React.FC<ChatListProps> = ({
       </div>
 
       {/* Conversations List with 3-Dot Options on Every Chat User */}
-      <div className="flex-1 min-h-0 overflow-y-auto pb-28 divide-y divide-neutral-200/60 dark:divide-white/[0.03]">
+      <div className="flex-1 min-h-0 overflow-y-auto pb-4 sm:pb-6 divide-y divide-neutral-200/60 dark:divide-white/[0.03]">
         {sortedConversations.length === 0 ? (
           <div className="flex flex-col items-center justify-center p-8 text-center text-neutral-500">
             <MessageSquare className="w-8 h-8 mb-2 opacity-30 text-[var(--accent-primary)]" />
@@ -482,6 +485,9 @@ export const ChatList: React.FC<ChatListProps> = ({
 
             const hasUnread = Boolean(conv.unreadCount && conv.unreadCount > 0);
             const isMenuOpen = openMenuConvId === conv.id;
+            const activeTypers = conv.isBlocked
+              ? []
+              : chatStore.getTypingUsers(conv.id, currentUserId);
 
             return (
               <div
@@ -596,39 +602,56 @@ export const ChatList: React.FC<ChatListProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <div
                       className={`flex items-center gap-1 min-w-0 text-[11px] sm:text-xs truncate pr-2 ${
-                        hasUnread
+                        activeTypers.length > 0
+                          ? 'text-emerald-500 dark:text-emerald-400 font-semibold italic'
+                          : hasUnread
                           ? 'text-[var(--text-main)] font-semibold'
                           : 'text-[var(--text-muted)]'
                       }`}
                     >
-                      {isFromMe && (
-                        isSeen ? (
-                          <span title="Seen (Double Blue Tick)" className="inline-flex items-center">
-                            <CheckCheck className="w-3.5 h-3.5 text-sky-400 dark:text-sky-400 shrink-0 stroke-[2.5]" />
+                      {activeTypers.length > 0 ? (
+                        <span className="flex items-center gap-1.5 truncate">
+                          <span className="inline-flex items-center gap-0.5 shrink-0">
+                            <span className="w-1 h-1 rounded-full bg-current animate-bounce" style={{ animationDelay: '0ms' }} />
+                            <span className="w-1 h-1 rounded-full bg-current animate-bounce" style={{ animationDelay: '150ms' }} />
+                            <span className="w-1 h-1 rounded-full bg-current animate-bounce" style={{ animationDelay: '300ms' }} />
                           </span>
-                        ) : isDelivered ? (
-                          <span title="Delivered (Double Black/Grey Tick)" className="inline-flex items-center">
-                            <CheckCheck className="w-3.5 h-3.5 text-neutral-600 dark:text-neutral-400 shrink-0 stroke-[2.2]" />
+                          <span className="truncate">
+                            {conv.isGroup ? `${activeTypers[0].name} is typing...` : 'typing...'}
                           </span>
-                        ) : (
-                          <span title="Sent (1 Tick - Net Offline)" className="inline-flex items-center">
-                            <Check className="w-3.5 h-3.5 text-neutral-600 dark:text-neutral-400 shrink-0 stroke-[2.2]" />
-                          </span>
-                        )
-                      )}
-                      {conv.lastMessageText?.startsWith('🎤') || conv.lastMessageText?.startsWith('①') ? (
-                        <span className="flex items-center gap-1 text-[var(--accent-primary)] font-mono text-[11px] truncate">
-                          <Mic className="w-3 h-3 shrink-0" />
-                          <span>{conv.lastMessageText?.startsWith('①') ? '1x Voice memo' : 'Voice memo'}</span>
                         </span>
                       ) : (
-                        <span className="truncate">
-                          {conv.lastMessageText
-                            ? formatChatPreviewText(conv.lastMessageText)
-                            : isSelfChat
-                            ? 'Message yourself · Saved Notes'
-                            : ''}
-                        </span>
+                        <>
+                          {isFromMe && (
+                            isSeen ? (
+                              <span title="Seen (Double Blue Tick)" className="inline-flex items-center">
+                                <CheckCheck className="w-3.5 h-3.5 text-sky-400 dark:text-sky-400 shrink-0 stroke-[2.5]" />
+                              </span>
+                            ) : isDelivered ? (
+                              <span title="Delivered (Double Black/Grey Tick)" className="inline-flex items-center">
+                                <CheckCheck className="w-3.5 h-3.5 text-neutral-600 dark:text-neutral-400 shrink-0 stroke-[2.2]" />
+                              </span>
+                            ) : (
+                              <span title="Sent (1 Tick - Net Offline)" className="inline-flex items-center">
+                                <Check className="w-3.5 h-3.5 text-neutral-600 dark:text-neutral-400 shrink-0 stroke-[2.2]" />
+                              </span>
+                            )
+                          )}
+                          {conv.lastMessageText?.startsWith('🎤') || conv.lastMessageText?.startsWith('①') ? (
+                            <span className="flex items-center gap-1 text-[var(--accent-primary)] font-mono text-[11px] truncate">
+                              <Mic className="w-3 h-3 shrink-0" />
+                              <span>{conv.lastMessageText?.startsWith('①') ? '1x Voice memo' : 'Voice memo'}</span>
+                            </span>
+                          ) : (
+                            <span className="truncate">
+                              {conv.lastMessageText
+                                ? formatChatPreviewText(conv.lastMessageText)
+                                : isSelfChat
+                                ? 'Message yourself · Saved Notes'
+                                : ''}
+                            </span>
+                          )}
+                        </>
                       )}
                     </div>
 

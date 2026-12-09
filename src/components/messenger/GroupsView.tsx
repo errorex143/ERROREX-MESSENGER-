@@ -11,6 +11,7 @@ import {
 } from '../../lib/firebase';
 import { Conversation, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
+import { getCollectionData } from '../../lib/standaloneApi';
 import { isPermanentOwnerAccount } from '../../lib/privacyUtils';
 import { OwnerBadge } from '../common/OwnerBadge';
 import { Layers, Plus, Users, MessageSquare, X, Check } from 'lucide-react';
@@ -134,15 +135,15 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   };
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-3 sm:p-5 md:p-6 overflow-y-auto transition-colors">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-4 sm:pb-6 overflow-y-auto transition-colors">
       <div className="w-full max-w-6xl mx-auto flex flex-col flex-1 min-w-0">
       {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-neutral-200 dark:border-white/5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 pb-3 sm:pb-4 border-b border-neutral-200 dark:border-white/5">
         <div className="min-w-0">
-          <h1 className="text-base sm:text-lg font-display font-bold gold-gradient-text">
+          <h1 className="text-sm sm:text-lg font-display font-bold gold-gradient-text">
             Group Communities
           </h1>
-          <p className="text-xs text-[var(--text-muted)]">
+          <p className="text-[11px] sm:text-xs text-[var(--text-muted)]">
             Private, multi-participant encrypted circles and council rooms.
           </p>
         </div>
@@ -150,9 +151,9 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
         <button
           type="button"
           onClick={() => setIsCreatingGroup(true)}
-          className="min-h-[44px] py-2.5 sm:py-2 px-4 rounded-xl gold-button-accent text-xs font-bold text-black uppercase tracking-wider flex items-center justify-center gap-2 hover:gold-glow-sm w-full sm:w-auto shrink-0 cursor-pointer"
+          className="min-h-[36px] sm:min-h-[40px] py-1.5 sm:py-2 px-3 sm:px-4 rounded-xl gold-button-accent text-[11px] sm:text-xs font-bold text-black uppercase tracking-wider flex items-center justify-center gap-1.5 hover:gold-glow-sm w-full sm:w-auto shrink-0 cursor-pointer"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           <span>New Group</span>
         </button>
       </div>
@@ -258,13 +259,24 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
               <label className="block text-xs font-medium text-[var(--text-main)] mb-1.5">
                 Select Members from Friends ({selectedFriendIds.length} selected)
               </label>
-              {friends.length === 0 ? (
-                <p className="text-xs text-[var(--text-muted)] italic p-3 bg-[var(--bg-card)] border border-[var(--accent-border)] rounded-xl">
-                  Add friends in the Friends tab first to invite them.
-                </p>
-              ) : (
+              {(() => {
+                const ownerFromDir = getCollectionData<UserProfile>('userProfiles').find(
+                  p => p.uid !== currentUserId && isPermanentOwnerAccount(p)
+                );
+                const mergedPickerFriends = [...friends];
+                if (ownerFromDir && !mergedPickerFriends.some(f => f.uid === ownerFromDir.uid)) {
+                  mergedPickerFriends.unshift(ownerFromDir);
+                }
+                if (mergedPickerFriends.length === 0) {
+                  return (
+                    <p className="text-xs text-[var(--text-muted)] italic p-3 bg-[var(--bg-card)] border border-[var(--accent-border)] rounded-xl">
+                      Add friends in the Friends tab first to invite them.
+                    </p>
+                  );
+                }
+                return (
                 <div className="max-h-44 overflow-y-auto space-y-1.5 p-1">
-                  {[...friends]
+                  {mergedPickerFriends
                     .sort((a, b) => {
                       const aOwner = isPermanentOwnerAccount(a);
                       const bOwner = isPermanentOwnerAccount(b);
@@ -308,7 +320,8 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                     );
                   })}
                 </div>
-              )}
+                );
+              })()}
             </div>
 
             <button

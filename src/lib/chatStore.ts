@@ -137,6 +137,110 @@ function emitIncomingMessage(event: IncomingMessageEvent) {
   });
 }
 
+export interface TypingUserInfo {
+  userId: string;
+  name: string;
+  expiresAt: number;
+}
+
+const typingStateMap = new Map<string, Map<string, TypingUserInfo>>();
+const typingListeners = new Set<() => void>();
+let typingSupabaseChannel: any = null;
+let typingBroadcastChannel: BroadcastChannel | null = null;
+let typingPruneTimer: any = null;
+const TYPING_STORAGE_EVT_KEY = 'errorex_typing_evt_v1';
+
+function notifyTypingListeners() {
+  typingListeners.forEach(fn => {
+    try {
+      fn();
+    } catch {
+      // quiet
+    }
+  });
+}
+
+function scheduleTypingPrune() {
+  if (typingPruneTimer) return;
+  typingPruneTimer = setInterval(() => {
+    const now = Date.now();
+    let changed = false;
+    typingStateMap.forEach((usersMap, convId) => {
+      usersMap.forEach((info, uid) => {
+        if (info.expiresAt <= now) {
+          usersMap.delete(uid);
+          changed = true;
+        }
+      });
+      if (usersMap.size === 0) {
+        typingStateMap.delete(convId);
+      }
+    });
+    if (typingStateMap.size === 0 && typingPruneTimer) {
+      clearInterval(typingPruneTimer);
+      typingPruneTimer = null;
+    }
+    if (changed) notifyTypingListeners();
+  }, 1000);
+}
+
+function applyIncomingTypingEvent(payload: {
+  conversationId?: string;
+  senderId?: string;
+  senderName?: string;
+  isTyping?: boolean;
+}) {
+  const { conversationId, senderId, senderName, isTyping } = payload || {};
+  if (!conversationId || !senderId) return;
+
+  let usersMap = typingStateMap.get(conversationId);
+  if (isTyping) {
+    if (!usersMap) {
+      usersMap = new Map();
+      typingStateMap.set(conversationId, usersMap);
+    }
+    usersMap.set(senderId, {
+      userId: senderId,
+      name: senderName || 'User',
+      expiresAt: Date.now() + 4500
+    });
+    scheduleTypingPrune();
+  } else if (usersMap) {
+    usersMap.delete(senderId);
+    if (usersMap.size === 0) {
+      typingStateMap.delete(conversationId);
+    }
+  }
+  notifyTypingListeners();
+}
+
+function ensureLocalTypingChannels() {
+  if (typeof window === 'undefined') return;
+  if (!typingBroadcastChannel && typeof BroadcastChannel !== 'undefined') {
+    try {
+      typingBroadcastChannel = new BroadcastChannel('errorex_typing_bc');
+      typingBroadcastChannel.onmessage = event => {
+        if (event?.data) applyIncomingTypingEvent(event.data);
+      };
+    } catch {
+      // quiet
+    }
+  }
+}
+
+if (typeof window !== 'undefined') {
+  ensureLocalTypingChannels();
+  window.addEventListener('storage', e => {
+    if (e.key === TYPING_STORAGE_EVT_KEY && e.newValue) {
+      try {
+        applyIncomingTypingEvent(JSON.parse(e.newValue));
+      } catch {
+        // quiet
+      }
+    }
+  });
+}
+
 let chatRealtimeChannel: any = null;
 let chatRealtimeUid: string | null = null;
 let chatPollTimer: any = null;
@@ -195,6 +299,67 @@ export const chatStore = {
     };
   },
 
+  subscribeTyping(fn: () => void) {
+    ensureLocalTypingChannels();
+    typingListeners.add(fn);
+    return () => {
+      typingListeners.delete(fn);
+    };
+  },
+
+  getTypingUsers(conversationId: string, excludeUserId?: string): TypingUserInfo[] {
+    const usersMap = typingStateMap.get(conversationId);
+    if (!usersMap) return [];
+    const now = Date.now();
+    const active: TypingUserInfo[] = [];
+    usersMap.forEach(info => {
+      if (info.expiresAt > now && (!excludeUserId || info.userId !== excludeUserId)) {
+        active.push(info);
+      }
+    });
+    return active;
+  },
+
+  emitTypingStatus(conversationId: string, senderId: string, senderName: string, isTyping: boolean) {
+    if (!conversationId || !senderId) return;
+    ensureLocalTypingChannels();
+    const payload = {
+      conversationId,
+      senderId,
+      senderName: senderName || 'User',
+      isTyping,
+      ts: Date.now()
+    };
+
+    if (typingSupabaseChannel) {
+      try {
+        typingSupabaseChannel.send({
+          type: 'broadcast',
+          event: 'typing',
+          payload
+        });
+      } catch {
+        // quiet
+      }
+    }
+
+    if (typingBroadcastChannel) {
+      try {
+        typingBroadcastChannel.postMessage(payload);
+      } catch {
+        // quiet
+      }
+    }
+
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(TYPING_STORAGE_EVT_KEY, JSON.stringify(payload));
+      }
+    } catch {
+      // quiet
+    }
+  },
+
   stopRealtime() {
     if (chatRealtimeChannel && supabase) {
       try {
@@ -203,7 +368,15 @@ export const chatStore = {
         // ignore
       }
     }
+    if (typingSupabaseChannel && supabase) {
+      try {
+        supabase.removeChannel(typingSupabaseChannel);
+      } catch {
+        // ignore
+      }
+    }
     chatRealtimeChannel = null;
+    typingSupabaseChannel = null;
     chatRealtimeUid = null;
     if (chatPollTimer) {
       clearInterval(chatPollTimer);
@@ -526,6 +699,24 @@ export const chatStore = {
             const remoteMsgs = await fetchSupabaseMessages(row.conversation_id);
             if (remoteMsgs.length > 0) {
               this.mergeRemoteMessages(row.conversation_id, remoteMsgs, uid, false);
+            }
+          })
+          .subscribe();
+
+        if (typingSupabaseChannel) {
+          try {
+            supabase.removeChannel(typingSupabaseChannel);
+          } catch {
+            // ignore
+          }
+        }
+        typingSupabaseChannel = supabase
+          .channel('errorex_typing_global', {
+            config: { broadcast: { self: false } }
+          })
+          .on('broadcast', { event: 'typing' }, ({ payload }) => {
+            if (payload && payload.senderId && payload.senderId !== uid) {
+              applyIncomingTypingEvent(payload);
             }
           })
           .subscribe();
@@ -1058,16 +1249,65 @@ export const chatStore = {
   },
 
   deleteMessageForMe(conversationId: string, messageId: string, userId: string) {
+    this.deleteMessagesForMe(conversationId, [messageId], userId);
+  },
+
+  deleteMessagesForEveryone(conversationId: string, messageIds: string[]) {
+    if (!Array.isArray(messageIds) || messageIds.length === 0) return;
+    const idSet = new Set(messageIds);
     const messages = this.getMessages(conversationId);
-    const msg = messages.find(m => m.id === messageId);
-    const targetConv = this.getAllConversations().find(c => c.id === conversationId);
-    if (msg) {
-      if (!msg.deletedFor) msg.deletedFor = [];
-      if (!msg.deletedFor.includes(userId)) {
-        msg.deletedFor.push(userId);
+    const convs = this.getAllConversations();
+    const targetConv = convs.find(c => c.id === conversationId);
+    const updatedMsgs: ChatMessage[] = [];
+
+    messages.forEach(msg => {
+      if (idSet.has(msg.id)) {
+        msg.text = '🚫 This message was deleted';
+        msg.isDeleted = true;
+        msg.deletedForEveryone = true;
+        msg.mediaUrl = undefined;
+        msg.mediaType = 'none';
+        updatedMsgs.push(msg);
       }
+    });
+
+    if (updatedMsgs.length > 0) {
       this.saveMessages(conversationId, messages);
-      upsertSupabaseMessage(msg, targetConv);
+      updatedMsgs.forEach(m => {
+        upsertSupabaseMessage(m, targetConv).catch(() => {});
+      });
+
+      const lastMsg = messages[messages.length - 1];
+      if (targetConv && lastMsg && idSet.has(lastMsg.id)) {
+        targetConv.lastMessageText = '🚫 This message was deleted';
+        this.saveConversations([...convs]);
+        upsertSupabaseConversation(targetConv);
+      }
+    }
+  },
+
+  deleteMessagesForMe(conversationId: string, messageIds: string[], userId: string) {
+    if (!Array.isArray(messageIds) || messageIds.length === 0) return;
+    const idSet = new Set(messageIds);
+    const messages = this.getMessages(conversationId);
+    const targetConv = this.getAllConversations().find(c => c.id === conversationId);
+    const updatedMsgs: ChatMessage[] = [];
+
+    messages.forEach(msg => {
+      if (idSet.has(msg.id)) {
+        if (!msg.deletedFor) msg.deletedFor = [];
+        if (!msg.deletedFor.includes(userId)) {
+          msg.deletedFor.push(userId);
+        }
+        updatedMsgs.push(msg);
+      }
+    });
+
+    if (updatedMsgs.length > 0) {
+      this.saveMessages(conversationId, messages);
+      updatedMsgs.forEach(m => {
+        upsertSupabaseMessage(m, targetConv).catch(() => {});
+      });
     }
   },
 

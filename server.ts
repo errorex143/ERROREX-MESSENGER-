@@ -278,6 +278,7 @@ interface DirectoryUser {
   username: string;
   displayName: string;
   email?: string;
+  isPermanentOwner?: boolean;
   photoURL?: string;
   bio?: string;
   isOnline?: boolean;
@@ -298,7 +299,12 @@ function loadUsersDirectory(): Map<string, DirectoryUser> {
       for (const [k, v] of Object.entries(data)) {
         const u = v as DirectoryUser;
         if (u && u.uid && !u.uid.includes('noor') && !u.uid.includes('test_user_noor') && u.uid !== 'user_test_partner') {
-          map.set(k, u);
+          map.set(k, {
+            ...u,
+            isPermanentOwner: Boolean(
+              u.isPermanentOwner || (u.email && u.email.trim().toLowerCase() === PERMANENT_ERROREX_EMAIL)
+            )
+          });
         }
       }
     }
@@ -327,11 +333,20 @@ app.get('/api/users', (_req: Request, res: Response) => {
   try {
     const list = Array.from(usersDirectory.values())
       .sort((a, b) => {
+        const aOwner = Boolean(a.isPermanentOwner || a.email === PERMANENT_ERROREX_EMAIL);
+        const bOwner = Boolean(b.isPermanentOwner || b.email === PERMANENT_ERROREX_EMAIL);
+        if (aOwner && !bOwner) return -1;
+        if (!aOwner && bOwner) return 1;
         if (a.isOnline && !b.isOnline) return -1;
         if (!a.isOnline && b.isOnline) return 1;
         return (b.updatedAt || '').localeCompare(a.updatedAt || '');
       })
-      .map(({ email: _hiddenEmail, ...publicUser }) => publicUser);
+      .map(({ email: _hiddenEmail, ...publicUser }) => ({
+        ...publicUser,
+        isPermanentOwner: Boolean(
+          publicUser.isPermanentOwner || _hiddenEmail === PERMANENT_ERROREX_EMAIL
+        )
+      }));
     res.json({ users: list });
   } catch (error) {
     console.error('Error in GET /api/users:', error);
@@ -342,7 +357,7 @@ app.get('/api/users', (_req: Request, res: Response) => {
 // Register or update user in shared website directory
 app.post('/api/users/sync', (req: Request, res: Response) => {
   try {
-    const { uid, username, displayName, email, photoURL, bio, isOnline, lastSeen, createdAt } = req.body || {};
+    const { uid, username, displayName, email, isPermanentOwner, photoURL, bio, isOnline, lastSeen, createdAt } = req.body || {};
     if (!uid || typeof uid !== 'string') {
       return res.status(400).json({ error: 'Valid uid is required' });
     }
@@ -355,7 +370,11 @@ app.post('/api/users/sync', (req: Request, res: Response) => {
       typeof email === 'string' && email.trim()
         ? email.trim().toLowerCase()
         : existing?.email;
-    const isPermanentRoot = normalizedEmail === PERMANENT_ERROREX_EMAIL;
+    const isPermanentRoot = Boolean(
+      normalizedEmail === PERMANENT_ERROREX_EMAIL ||
+      isPermanentOwner === true ||
+      existing?.isPermanentOwner === true
+    );
     const nowIso = new Date().toISOString();
     const record: DirectoryUser = {
       uid,
@@ -366,6 +385,7 @@ app.post('/api/users/sync', (req: Request, res: Response) => {
         ? displayName.trim()
         : existing?.displayName || (isPermanentRoot ? 'ERROREX' : 'ERROREX Member'),
       ...(normalizedEmail ? { email: normalizedEmail } : {}),
+      isPermanentOwner: isPermanentRoot,
       photoURL: typeof photoURL === 'string' ? photoURL : (existing?.photoURL || ''),
       bio: typeof bio === 'string' ? bio : (existing?.bio || 'Available on ERROREX'),
       isOnline: typeof isOnline === 'boolean' ? isOnline : (existing?.isOnline ?? true),

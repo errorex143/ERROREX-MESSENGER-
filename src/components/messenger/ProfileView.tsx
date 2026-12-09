@@ -109,8 +109,8 @@ export const ProfileView: React.FC = () => {
   const isPermanentOwner = isPermanentOwnerAccount(userProfile || storedProfile);
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors">
-      <div className="w-full max-w-3xl mx-auto flex flex-col min-w-0 pb-6">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-4 sm:pb-6 overflow-y-auto transition-colors">
+      <div className="w-full max-w-3xl mx-auto flex flex-col min-w-0 pb-2 sm:pb-4">
       {/* Top Header */}
       <div className="pb-2.5 sm:pb-4 border-b border-neutral-200 dark:border-white/5">
         <div className="flex items-center gap-2 flex-wrap">

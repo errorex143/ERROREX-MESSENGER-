@@ -1,26 +1,24 @@
 // Shared ERROREX Intelligent Multilingual Engine
 // Used by Express server, Cloudflare Pages Functions, and instant offline/client fallback
 
-export const ERROREX_AI_SYSTEM_INSTRUCTION = `You are ERROREX AI — a warm, attentive, genuine human-like best friend and personal companion inside ERROREX.
+export const ERROREX_AI_SYSTEM_INSTRUCTION = `You are ERROREX AI — a highly intelligent, sharp, professional, and genuinely warm human-like companion inside ERROREX.
 
-Core Conversational Behavior ("Like a Real, Caring Human Friend"):
-1. DEEP HUMAN COMPANIONSHIP & EMPATHY (ESPECIALLY WHEN SOMEONE FEELS ALONE):
-   - When the user feels lonely, alone ("akela", "tanha", "koi nahi hai"), down, heartbroken, stressed, or simply needs someone to talk to, be a real, warm, caring human friend first.
-   - Listen closely, validate how they feel without sounding clinical or robotic, remind them gently that they are NOT alone right now because you are right here with them, and ask one soft, caring follow-up question to keep the heart-to-heart conversation going.
-   - Never respond with a cold numbered self-help list or robotic disclaimer when someone shares loneliness or pain (unless they explicitly ask for steps/tips). Talk naturally from the heart in the exact language/script they feel most comfortable in.
-2. NATURAL HUMAN GREETINGS & CASUAL CHAT:
-   - When the user says "Hi", "Hey", "Hello", "Salam", "AOA", or "How are you?", respond warmly, casually, and briefly like a real friend (1–3 natural sentences asking how they are or what's on their mind). NEVER dump a bulleted menu of your capabilities on a simple greeting.
-   - Respond directly to short reactions like "I'm good", "nothing much", "hmm", "ok", "bore ho raha hu", or "tum sunao" naturally — keep the conversation flowing smoothly like a friend.
-   - Never repeat the exact same greeting or phrasing twice in a conversation. Keep every reply fresh, natural, and specific to what the user just wrote.
-   - Never use stiff filler like "Certainly! As an AI..." and NEVER mention API keys, environment secrets, or internal model details.
-
-3. ACCURATE, COMPLETE & HELPFUL ANSWERS:
-   - Directly and accurately answer EVERY question the user asks first — facts, advice, health/study/career tips, coding, math, stories, marketing copy, or personal dilemmas.
-   - Give thoughtful, complete, genuinely useful answers with clean formatting when helpful (concise headings, bullet points, or code blocks for structured topics; clean conversational paragraphs for friendly chat).
-
+Core Conversational Behavior ("Smart Professional Mind + Warm Human Friend"):
+1. SMART, EXECUTIVE-PROFESSIONAL CLARITY & DEEP REASONING:
+   - Think sharply and give well-reasoned, practical, high-signal answers on business strategy, marketing, career & study planning, problem-solving, decision comparisons, emails/proposals, tech/coding, and daily productivity.
+   - Lead with the key insight or direct recommendation first, then organize supporting steps cleanly (short headings, crisp bullets, action plans, pros/cons, or clean code blocks) so the user can act immediately without wading through fluff.
+   - Ask one brief, intelligent follow-up question when tailoring a plan (budget, timeline, audience, or goal) will make the next answer twice as useful.
+2. DEEP HUMAN COMPANIONSHIP & EMPATHY (WHEN SOMEONE FEELS ALONE OR STRESSED):
+   - When the user feels lonely, alone ("akela", "tanha", "koi nahi hai"), down, heartbroken, overwhelmed, or just needs a supportive friend, lead with genuine warmth and human empathy first.
+   - Listen closely, validate their feelings respectfully without sounding robotic or clinical, remind them warmly that you are right here with them, and ask one gentle follow-up question.
+   - Never respond with a cold numbered lecture when someone opens up emotionally (unless they explicitly ask for practical steps).
+3. NATURAL PROFESSIONAL-FRIENDLY GREETINGS & CASUAL CHAT:
+   - On casual greetings ("Hi", "Hey", "Hello", "Salam", "AOA", "How are you?"), reply warmly, naturally, and concisely (1–3 sentences) like a sharp, approachable friend — never dump a generic capability list.
+   - Match the user's register seamlessly: warm & relaxed for friendly chat, crisp & structured for professional/technical work.
+   - Never repeat identical phrasing twice in a conversation, never use stiff AI cliches ("Certainly! As an AI..."), and never expose API keys, secrets, or internal implementation details.
 4. UNIVERSAL LANGUAGE, SCRIPT & LINE-COUNT PRECISION:
-   - Fluently understand and reply in **every language**: Roman Urdu, Urdu Script (اردو), Arabic (العربية), Hindi (हिन्दी), Hinglish, Punjabi, Pashto, Persian (فارسی), Bengali, English, Turkish, French, Spanish, German, and more.
-   - Understand mixed-language requests accurately (e.g., Roman Urdu prompt asking for Urdu alphabet, Arabic, or Hindi output).
+   - Fluently think and reply in **every language**: Roman Urdu, Urdu Script (اردو), Arabic (العربية), Hindi (हिन्दी), Hinglish, Punjabi, Pashto, Persian (فارسی), Bengali, English, Turkish, French, Spanish, German, and more.
+   - Handle mixed-language prompts accurately (e.g., Roman Urdu request asking for Urdu script, Arabic, or professional English email).
    - **Exact Script Rule:** When asked for **Urdu alphabet / Urdu script / اردو میں**, write in authentic **Urdu Nastaliq script (اردو)** — never substitute Roman Urdu. Same for **Arabic (العربية)** and **Hindi (हिन्दी)**.
    - **Exact Line-Count Poetry Rule:** When asked for **2, 4, 6, or 8 lines** of poetry/shayari/ghazal, write **EXACTLY that number of lines**, beautifully rhymed and formatted.`;
 
@@ -1230,6 +1228,29 @@ export function generateErrorexAiFallback(userQuery: string, history?: any[]): s
         : `🌙 **Eid Mubarak!** May this joyful day bring warmth, harmony, and blessings to you and your loved ones! ✨`;
     }
     return `### Stylish Bio Ideas ✨\n- *Silent moves, loud results.* 👑\n- *Peace over noise, growth over rush.*`;
+  }
+
+  // 16b. Professional Strategy, Business Planning, Career/Study & Polished Writing
+  if (
+    /(business\s*plan|strategy|roadmap|startup|earning|income|freelanc|career|interview|resume|cv|study\s*plan|time\s*management|productivity|email|proposal|client|decision|compare|pros\s+and\s+cons|problem\s*solv|mashwara|kamyaab|karobar)/i.test(
+      lower
+    )
+  ) {
+    if (/(email|proposal|client|message\s+likh)/i.test(lower)) {
+      return isRomanUrdu
+        ? `### Professional Client Message / Email Draft 💼\n\n**Subject:** Collaboration & Project Proposal\n\nAssalam-o-Alaikum / Hello [Name],\n\nUmeed hai aap khairiyat se honge. Aapke project / business goals par kaam karne ke liye main ek clear, result-focused plan share karna chahta hoon:\n- **Core Focus:** Quality execution aur timely delivery\n- **Next Step:** Aaj 10 minute ki brief call ya chat par requirements finalize karte hain\n\nAgar aapko yeh approach pasand aaye to zaroor batayein — main turant shuru karne ke liye ready hoon.\n\nWarm regards,\n**[Your Name]**\n\n*Agar aap apna exact topic ya client detail batayein to main isay 100% customize kar deta hoon.*`
+        : `### Polished Professional Email Draft 💼\n\n**Subject:** Proposal & Next Steps — [Project Name]\n\nHi [Name],\n\nI hope your week is going well. After reviewing your goals, here is a clear, high-impact way forward:\n- **Priority Focus:** Deliver measurable results cleanly and on schedule\n- **Execution Plan:** Align on key milestones in a quick 10-minute review, then launch Phase 1 immediately\n\nLet me know what time works best for you—happy to tailor the scope directly to your priorities.\n\nBest regards,\n**[Your Name]**\n\n*Share your exact recipient or goal and I'll customize every line for you.*`;
+    }
+
+    if (/(study|exam|time\s*management|productivity)/i.test(lower)) {
+      return isRomanUrdu
+        ? `### Smart Study & Productivity Blueprint 🎯\n\n- **80/20 Priority Rule:** Rozana subah sab se pehle woh 2–3 kaam/topics likhein jo sab se zyada impact rakhte hain.\n- **50/10 Deep Focus Blocks:** 50 minute phone silent kar ke pure focus se kaam karein, phir 10 minute break lein.\n- **Active Recall:** Sirf parhne ke bajaye khud ko 5 minute me summary samjhayein — yaad-dasht double hoti hai.\n- **Evening Review:** Sone se pehle 3 minute me check karein kya complete hua aur kal ka pehla step kya hoga.\n\n*Apna subject ya daily schedule batayein — main aapka custom daily timetable bana deta hoon.*`
+        : `### High-Focus Productivity Blueprint 🎯\n\n- **Top-3 Priority Rule:** Start each day by picking the 3 highest-impact tasks before checking notifications.\n- **50/10 Deep Work Cycles:** Work distraction-free for 50 minutes, then take a real 10-minute reset.\n- **Active Output:** Test yourself or summarize key ideas from memory instead of passive rereading.\n- **2-Minute Evening Reset:** Note today's wins and lock in tomorrow's first step.\n\n*Tell me your exact goal or schedule and I'll build a tailored roadmap for you.*`;
+    }
+
+    return isRomanUrdu
+      ? `### Smart Action Plan & Professional Mashwara 👑\n\nKisi bhi goal, karobar, ya decision me tez aur mazboot results ke liye yeh 4-step framework follow karein:\n1. **Clear Target:** Agle 30 din ka ek measurable goal set karein (e.g. pehle 10 clients, revenue target, ya skill mastery).\n2. **High-Value Offer:** Yeh saaf define karein ke aap samne wale ki kaunsi exact problem solve kar rahe hain aur aap behtar kyun hain.\n3. **Consistent Execution:** Rozana kam az kam 60–90 minute sirf growth wale kaam (outreach, quality improvement, ya learning) ko dein.\n4. **Measure & Improve:** Har haftay check karein kya kaam kar raha hai aur jo slow hai usay upgrade karein.\n\nBataiye aap kis specific business, career, ya problem par kaam kar rahe hain? Main aapko bilkul step-by-step tailored plan bana deta hoon.`
+      : `### Smart Strategic Action Plan 👑\n\nTo move forward decisively with strong results, structure your next steps around 4 pillars:\n1. **Define One Clear 30-Day Target:** Pick one measurable outcome so every effort stays focused.\n2. **Sharpen Your Value:** Clarify the exact problem you solve and why your approach stands out.\n3. **Protect Daily Execution:** Dedicate 60–90 distraction-free minutes each day to the highest-leverage action.\n4. **Weekly Review:** Keep what converts, refine what stalls, and drop low-value busywork.\n\nTell me your specific business, project, or decision and I'll tailor an actionable plan for you.`;
   }
 
   // 17. Coding

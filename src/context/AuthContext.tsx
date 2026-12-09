@@ -27,6 +27,7 @@ import {
   sendOfflineBeacon
 } from '../lib/supabaseSync';
 import { chatStore } from '../lib/chatStore';
+import { ensurePermanentOwnerFriendship } from '../lib/socialActions';
 import { isPermanentProtectedEmail } from '../lib/privacyUtils';
 import { UserProfile } from '../types';
 
@@ -147,6 +148,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         hydrateStandaloneFromSupabase(currentUser.uid),
         chatStore.hydrateFromSupabase(currentUser.uid)
       ]);
+      await ensurePermanentOwnerFriendship(currentUser.uid);
       chatStore.ensureSelfConversation(activeProfile);
       // Push any pending local chats/messages created while offline
       await chatStore.syncPendingToSupabase(currentUser.uid);

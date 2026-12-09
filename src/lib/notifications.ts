@@ -321,10 +321,19 @@ export function triggerDeviceVibration(): void {
   if (!prefs.vibrateEnabled) return;
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      navigator.vibrate(TEN_PULSE_VIBRATION);
+      const ok = navigator.vibrate(TEN_PULSE_VIBRATION);
+      if (!ok) {
+        navigator.vibrate(280);
+      }
     }
   } catch {
-    // quiet
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(280);
+      }
+    } catch {
+      // quiet
+    }
   }
 }
 

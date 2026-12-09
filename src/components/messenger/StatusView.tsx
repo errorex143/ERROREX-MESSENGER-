@@ -15,7 +15,7 @@ import { UserStatus, UserProfile, Friendship } from '../../types';
 import { GroupsView } from './GroupsView';
 import { OwnerBadge } from '../common/OwnerBadge';
 import { chatStore } from '../../lib/chatStore';
-import { getCollectionData } from '../../lib/standaloneApi';
+import { getCollectionData, hydrateStandaloneFromSupabase } from '../../lib/standaloneApi';
 import {
   canViewUserStatus,
   canViewProfilePhoto,
@@ -66,13 +66,47 @@ export const StatusView: React.FC<StatusViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    let isMounted = true;
+    const hydrateDirectory = async () => {
+      await hydrateStandaloneFromSupabase(currentUserId).catch(() => {});
+      const localList = getCollectionData<UserProfile>('userProfiles');
+      try {
+        const res = await fetch('/api/users');
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = await res.json();
+          if (Array.isArray(data.users)) {
+            const byUid = new Map<string, UserProfile>();
+            localList.forEach(p => {
+              if (p?.uid) byUid.set(p.uid, p);
+            });
+            data.users.forEach((p: UserProfile) => {
+              if (p?.uid && !byUid.has(p.uid)) byUid.set(p.uid, p);
+            });
+            if (isMounted) setDirectoryProfiles(Array.from(byUid.values()));
+            return;
+          }
+        }
+      } catch {
+        // static hosting fallback
+      }
+      if (isMounted && localList.length > 0) {
+        setDirectoryProfiles(localList);
+      }
+    };
+
+    void hydrateDirectory();
+
     const unsubProfiles = onSnapshot(collection(db, 'userProfiles'), snap => {
       const list: UserProfile[] = [];
       snap.forEach((d: any) => list.push(d.data() as UserProfile));
-      setDirectoryProfiles(list);
+      if (isMounted) setDirectoryProfiles(list);
     });
-    return () => unsubProfiles();
-  }, []);
+    return () => {
+      isMounted = false;
+      unsubProfiles();
+    };
+  }, [currentUserId]);
 
   // Load active 24-hour statuses
   useEffect(() => {
@@ -222,7 +256,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
   }
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-20 sm:pb-6 overflow-y-auto transition-colors">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none p-2.5 sm:p-5 md:p-6 pb-4 sm:pb-6 overflow-y-auto transition-colors">
       <div className="w-full max-w-6xl mx-auto flex flex-col flex-1 min-w-0">
       {/* Sub-tab Navigation */}
       <div className="flex items-center gap-1.5 pb-2.5 sm:pb-4 mb-3 sm:mb-4 border-b border-neutral-200 dark:border-white/5 overflow-x-auto scrollbar-none shrink-0">
@@ -266,7 +300,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
       </div>
 
       {/* Grid of Stories */}
-      <div className="mt-6 space-y-6">
+      <div className="mt-4 sm:mt-6 space-y-5 sm:space-y-6">
         {/* My Status */}
         <div>
           <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-3">
@@ -321,12 +355,16 @@ export const StatusView: React.FC<StatusViewProps> = ({
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5 sm:gap-3">
               {friendsStatuses.map((st, idx) => {
                 const ownerProfile = getOwnerProfile(st.userId);
-                const isOwnerBadge = isPermanentOwnerAccount(ownerProfile);
+                const isOwnerBadge = isPermanentOwnerAccount(ownerProfile || { uid: st.userId });
                 return (
                   <div
                     key={st.id}
                     onClick={() => setActiveStoryIndex(myStatuses.length + idx)}
-                    className="h-40 sm:h-52 rounded-2xl border border-[var(--accent-border)] hover:border-[var(--accent-primary)] overflow-hidden relative cursor-pointer shadow-md transition-all group"
+                    className={`h-40 sm:h-52 rounded-2xl border overflow-hidden relative cursor-pointer shadow-md transition-all group ${
+                      isOwnerBadge
+                        ? 'border-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40'
+                        : 'border-[var(--accent-border)] hover:border-[var(--accent-primary)]'
+                    }`}
                     style={{ backgroundColor: st.bgColor || '#18181B' }}
                   >
                     {st.mediaUrl ? (
@@ -336,12 +374,12 @@ export const StatusView: React.FC<StatusViewProps> = ({
                         {st.text}
                       </div>
                     )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/35 p-2 sm:p-2.5 flex flex-col justify-between">
-                      <div className="flex items-center gap-1 min-w-0">
-                        <span className="text-[10px] font-semibold text-white truncate">
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-black/50 p-2 sm:p-2.5 flex flex-col justify-between">
+                      <div className="flex flex-col items-start gap-1 min-w-0">
+                        <span className="text-[10.5px] sm:text-[11px] font-bold text-white truncate max-w-full drop-shadow-sm">
                           {ownerProfile?.displayName || st.userName}
                         </span>
-                        {isOwnerBadge && <OwnerBadge compact />}
+                        {isOwnerBadge && <OwnerBadge compact showPermanent />}
                       </div>
                       <span className="text-[9px] font-mono text-[var(--accent-primary)]">
                         {new Date(st.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -363,7 +401,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
           {(() => {
             const current = visibleStatuses[activeStoryIndex];
             const ownerProfile = getOwnerProfile(current.userId);
-            const isOwnerBadge = isPermanentOwnerAccount(ownerProfile);
+            const isOwnerBadge = isPermanentOwnerAccount(ownerProfile || { uid: current.userId });
             const allowAvatar =
               current.userId === currentUserId ||
               canViewProfilePhoto(
@@ -393,9 +431,9 @@ export const StatusView: React.FC<StatusViewProps> = ({
                       )}
                     </div>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1 min-w-0">
                         <h3 className="text-xs font-bold truncate">{authorName}</h3>
-                        {isOwnerBadge && <OwnerBadge compact />}
+                        {isOwnerBadge && <OwnerBadge compact showPermanent />}
                       </div>
                       <p className="text-[10px] text-neutral-400">
                         {new Date(current.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}

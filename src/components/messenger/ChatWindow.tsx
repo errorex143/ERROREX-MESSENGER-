@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ChatMessage, Conversation, FriendRequest, Friendship, PrivacySettings, ThemeName, ColorMode, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
-import { db, collection, onSnapshot, addDoc, updateDoc, doc } from '../../lib/firebase';
+import { db, collection, onSnapshot } from '../../lib/firebase';
 import { getCollectionData } from '../../lib/standaloneApi';
+import { sendFriendRequestOnce, acceptFriendRequestComplete } from '../../lib/socialActions';
 import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/supabaseSync';
 import {
   canViewProfilePhoto,
@@ -74,7 +75,8 @@ import {
   Ban,
   Upload,
   RotateCcw,
-  Plus
+  Plus,
+  CheckSquare
 } from 'lucide-react';
 
 const HERALDIC_AVATARS = [
@@ -383,8 +385,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const [profileSavedNotice, setProfileSavedNotice] = useState(false);
   const dpUploadRef = useRef<HTMLInputElement>(null);
 
-  // Delete message modal state (Delete for everyone vs Delete for me)
+  // Delete message modal state (Delete for everyone vs Delete for me + Multi-Select Delete)
   const [messageToDelete, setMessageToDelete] = useState<ChatMessage | null>(null);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
+  const [isBulkDeleteModalOpen, setIsBulkDeleteModalOpen] = useState(false);
   const [reactionPickerMessageId, setReactionPickerMessageId] = useState<string | null>(null);
   const [dpPreviewTarget, setDpPreviewTarget] = useState<AvatarPreviewTarget | null>(null);
   const [stickerTapTarget, setStickerTapTarget] = useState<ChatStickerTapTarget | null>(null);
@@ -424,6 +429,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       }
     );
     setIsChatMenuOpen(false);
+    setIsSelectionMode(false);
+    setSelectedMessageIds([]);
+    setIsBulkDeleteModalOpen(false);
   }, [conversation.id]);
 
   useEffect(() => {
@@ -581,6 +589,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [, setPresenceTick] = useState(0);
+  const [, setTypingTick] = useState(0);
+  const typingLastSentRef = useRef<number>(0);
+  const typingStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     const unsubProfiles = onSnapshot(collection(db, 'userProfiles'), snap => {
@@ -598,6 +609,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       snap.forEach((d: any) => list.push({ id: d.id, ...(d.data() as Omit<FriendRequest, 'id'>) }));
       setFriendRequestsList(list);
     });
+    const unsubTyping = chatStore.subscribeTyping(() => setTypingTick(t => t + 1));
     const onOnline = () => setIsBrowserOnline(true);
     const onOffline = () => setIsBrowserOnline(false);
     window.addEventListener('online', onOnline);
@@ -607,11 +619,17 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       unsubProfiles();
       unsubFriendships();
       unsubRequests();
+      unsubTyping();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       clearInterval(tick);
+      if (typingStopTimerRef.current) {
+        clearTimeout(typingStopTimerRef.current);
+        typingStopTimerRef.current = null;
+      }
+      chatStore.emitTypingStatus(conversation.id, currentUserId, currentUserName || 'User', false);
     };
-  }, []);
+  }, [conversation.id, currentUserId, currentUserName]);
 
   const isSelfChat = chatStore.isSelfConversation(conversation, currentUserId);
   const otherParticipantId = isSelfChat
@@ -792,11 +810,42 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
+  const stopLocalTypingSignal = () => {
+    if (typingStopTimerRef.current) {
+      clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    typingLastSentRef.current = 0;
+    chatStore.emitTypingStatus(conversation.id, currentUserId, currentUserName || 'User', false);
+  };
+
+  const handleComposerTextChange = (nextVal: string) => {
+    setInputText(nextVal);
+    if (isSelfChat || conversation.isBlocked || !isAcceptedFriend) return;
+    if (!nextVal.trim()) {
+      stopLocalTypingSignal();
+      return;
+    }
+    const now = Date.now();
+    if (now - typingLastSentRef.current > 1500) {
+      typingLastSentRef.current = now;
+      chatStore.emitTypingStatus(conversation.id, currentUserId, currentUserName || 'User', true);
+    }
+    if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
+    typingStopTimerRef.current = setTimeout(() => {
+      typingStopTimerRef.current = null;
+      typingLastSentRef.current = 0;
+      chatStore.emitTypingStatus(conversation.id, currentUserId, currentUserName || 'User', false);
+    }, 2800);
+  };
+
   // Send Text Message
   const handleSendMessage = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (conversation.isBlocked || !isAcceptedFriend) return;
     if (!inputText.trim()) return;
+
+    stopLocalTypingSignal();
 
     if (editingMessage) {
       chatStore.editMessage(conversation.id, editingMessage.id, inputText.trim());
@@ -967,14 +1016,20 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     if (!resolvedOtherUid || requestSending) return;
     setRequestSending(true);
     try {
-      await addDoc(collection(db, 'friendRequests'), {
+      await sendFriendRequestOnce({
         senderId: currentUserId,
         senderName: userProfile?.displayName || currentUserName || 'User',
         senderUsername: userProfile?.username || storedProfile.username || 'member',
         senderPhoto: userProfile?.photoURL || storedProfile.photoURL || '',
-        receiverId: resolvedOtherUid,
-        status: 'pending',
-        createdAt: new Date().toISOString()
+        receiverUser: {
+          uid: resolvedOtherUid,
+          displayName: liveProfile?.displayName || otherDetail?.displayName || chatTitle || 'User',
+          username: liveProfile?.username || otherDetail?.username || chatUsername || 'member',
+          photoURL: liveProfile?.photoURL || otherDetail?.photoURL || '',
+          bio: liveProfile?.bio || '',
+          createdAt: liveProfile?.createdAt || new Date().toISOString(),
+          isPermanentOwner: liveProfile?.isPermanentOwner || otherDetail?.isPermanentOwner
+        }
       });
     } catch (err) {
       console.warn('Friend request send notice:', err);
@@ -987,15 +1042,20 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     if (!pendingIncomingReq || !resolvedOtherUid || requestSending) return;
     setRequestSending(true);
     try {
-      await updateDoc(doc(db, 'friendRequests', pendingIncomingReq.id), {
-        status: 'accepted'
-      });
-      await addDoc(collection(db, 'friendships'), {
-        user1Id: pendingIncomingReq.senderId,
-        user2Id: pendingIncomingReq.receiverId,
-        users: [pendingIncomingReq.senderId, pendingIncomingReq.receiverId],
-        createdAt: new Date().toISOString()
-      });
+      await acceptFriendRequestComplete(
+        pendingIncomingReq,
+        currentUserId,
+        liveProfile ||
+          (otherDetail
+            ? {
+                uid: resolvedOtherUid,
+                displayName: otherDetail.displayName,
+                username: otherDetail.username,
+                photoURL: otherDetail.photoURL,
+                isPermanentOwner: otherDetail.isPermanentOwner
+              }
+            : null)
+      );
     } catch (err) {
       console.warn('Friend request accept notice:', err);
     } finally {
@@ -1074,39 +1134,63 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 </span>
               )}
             </div>
-            {/* Live Online / Offline status & Bio snippet */}
+            {/* Live Typing Indicator OR Online / Offline status & Bio snippet */}
             <div className="flex items-center gap-1 sm:gap-1.5 text-[9.5px] sm:text-[10px] min-w-0">
-              {isSelfChat ? (
-                <span className="text-[var(--accent-primary)] font-medium truncate">
-                  Message yourself · Personal Cloud
-                </span>
-              ) : allowOnline ? (
-                <span
-                  className="flex items-center gap-1 font-mono shrink-0"
-                  title={isContactOnline ? 'Online' : offlineFullLabel}
-                >
-                  <span className={`w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full shrink-0 ${isContactOnline ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
-                  {isContactOnline ? (
-                    <span className="text-emerald-500 dark:text-emerald-400 font-semibold">Online</span>
-                  ) : (
-                    <span className="text-neutral-500 font-medium">
-                      <span className="sm:hidden">{offlineCompactLabel}</span>
-                      <span className="hidden sm:inline">{offlineFullLabel}</span>
+              {(() => {
+                const liveTypers =
+                  isSelfChat || conversation.isBlocked
+                    ? []
+                    : chatStore.getTypingUsers(conversation.id, currentUserId);
+                if (liveTypers.length > 0) {
+                  return (
+                    <span className="flex items-center gap-1.5 text-emerald-500 dark:text-emerald-400 font-semibold truncate">
+                      <span className="inline-flex items-center gap-0.5 shrink-0">
+                        <span className="w-1 h-1 rounded-full bg-current animate-bounce" style={{ animationDelay: '0ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-current animate-bounce" style={{ animationDelay: '150ms' }} />
+                        <span className="w-1 h-1 rounded-full bg-current animate-bounce" style={{ animationDelay: '300ms' }} />
+                      </span>
+                      <span className="truncate">
+                        {conversation.isGroup ? `${liveTypers[0].name} is typing...` : 'typing...'}
+                      </span>
                     </span>
-                  )}
-                </span>
-              ) : null}
-              {!isSelfChat && allowOnline && visibleBio && <span className="text-neutral-500 shrink-0">·</span>}
-              {!isSelfChat && (visibleBio ? (
-                <span className="text-[var(--text-muted)] truncate">{visibleBio}</span>
-              ) : !allowOnline ? (
-                <span className="text-neutral-500 font-mono truncate">Privacy active</span>
-              ) : null)}
+                  );
+                }
+                return (
+                  <>
+                    {isSelfChat ? (
+                      <span className="text-[var(--accent-primary)] font-medium truncate">
+                        Message yourself · Personal Cloud
+                      </span>
+                    ) : allowOnline ? (
+                      <span
+                        className="flex items-center gap-1 font-mono shrink-0"
+                        title={isContactOnline ? 'Online' : offlineFullLabel}
+                      >
+                        <span className={`w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full shrink-0 ${isContactOnline ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
+                        {isContactOnline ? (
+                          <span className="text-emerald-500 dark:text-emerald-400 font-semibold">Online</span>
+                        ) : (
+                          <span className="text-neutral-500 font-medium">
+                            <span className="sm:hidden">{offlineCompactLabel}</span>
+                            <span className="hidden sm:inline">{offlineFullLabel}</span>
+                          </span>
+                        )}
+                      </span>
+                    ) : null}
+                    {!isSelfChat && allowOnline && visibleBio && <span className="text-neutral-500 shrink-0">·</span>}
+                    {!isSelfChat && (visibleBio ? (
+                      <span className="text-[var(--text-muted)] truncate">{visibleBio}</span>
+                    ) : !allowOnline ? (
+                      <span className="text-neutral-500 font-mono truncate">Privacy active</span>
+                    ) : null)}
+                  </>
+                );
+              })()}
             </div>
           </div>
         </div>
 
-        {/* Header Right: Encrypted Badge + In-Chat 3-Dot Menu (Wallpaper, Clear Chat, Block, Mute, Info) */}
+        {/* Header Right: Encrypted Badge + In-Chat 3-Dot Menu (Wallpaper, Select, Clear Chat, Block, Mute, Info) */}
         <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           <button
             type="button"
@@ -1130,7 +1214,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)]'
                   : 'bg-[var(--bg-card)] border-[var(--accent-border)] text-[var(--text-main)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]'
               }`}
-              title="Chat Options (Wallpaper, Clear Chat, Block)"
+              title="Chat Options (Wallpaper, Select Messages, Clear Chat, Block)"
             >
               <MoreVertical className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
             </button>
@@ -1147,6 +1231,19 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 >
                   <ImageIcon className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
                   <span>Chat Wallpaper</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsChatMenuOpen(false);
+                    setIsSelectionMode(true);
+                    setSelectedMessageIds([]);
+                  }}
+                  className="w-full px-3.5 py-2.5 text-xs flex items-center gap-2.5 hover:bg-[var(--accent-surface)] hover:text-[var(--accent-primary)] text-left transition-colors cursor-pointer font-medium"
+                >
+                  <CheckSquare className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                  <span>Select Messages</span>
                 </button>
 
                 <button
@@ -1223,6 +1320,56 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         </div>
       )}
 
+      {/* Multi-Select Delete Sticky Bar */}
+      {isSelectionMode && (
+        <div className="px-2.5 sm:px-4 py-1.5 bg-[var(--accent-surface)] border-b border-[var(--accent-primary)]/40 flex items-center justify-between gap-2 shrink-0 z-20">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-xs font-bold text-[var(--accent-primary)] tabular-nums">
+              {selectedMessageIds.length} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const visibleIds = messages
+                  .filter(m => !m.deletedFor?.includes(currentUserId))
+                  .map(m => m.id);
+                setSelectedMessageIds(
+                  selectedMessageIds.length === visibleIds.length ? [] : visibleIds
+                );
+              }}
+              className="text-[11px] font-semibold text-[var(--text-main)] hover:text-[var(--accent-primary)] underline cursor-pointer"
+            >
+              {selectedMessageIds.length ===
+              messages.filter(m => !m.deletedFor?.includes(currentUserId)).length
+                ? 'Clear All'
+                : 'Select All'}
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={selectedMessageIds.length === 0}
+              onClick={() => setIsBulkDeleteModalOpen(true)}
+              className="py-1 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Delete ({selectedMessageIds.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsSelectionMode(false);
+                setSelectedMessageIds([]);
+              }}
+              className="w-7 h-7 rounded-lg border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--text-main)] flex items-center justify-center cursor-pointer"
+              title="Cancel selection"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Messages Wrapper with Optional Custom Photo / Gradient Wallpaper */}
       <div className="flex-1 min-h-0 relative flex flex-col overflow-hidden">
         {wallpaperConfig && (
@@ -1245,7 +1392,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         )}
 
         {/* Messages Scroll Area */}
-        <div className="relative z-10 flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-4 space-y-2.5 sm:space-y-3.5 chat-scroll-area">
+        <div className="relative z-10 flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-4 space-y-1.5 sm:space-y-2.5 chat-scroll-area">
           {/* Encryption Safety Banner */}
           <div className="max-w-md mx-auto my-0.5 p-2 sm:p-2.5 rounded-xl bg-amber-500/15 backdrop-blur-sm border border-amber-500/25 text-center">
             <p className="text-[9.5px] sm:text-[10px] text-amber-500 dark:text-amber-400 flex items-center justify-center gap-1.5 font-mono">
@@ -1266,296 +1413,386 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               !isMsgDeleted &&
                 (parsedCustomSticker || (parsedCreatedSticker && msg.mediaUrl))
             );
+            const matchedLiveSticker =
+              !isMsgDeleted && msg.mediaType !== 'audio'
+                ? LIVE_STICKERS.find(s => s.emoji === trimmedText)
+                : undefined;
+            const isCompactPlainText = Boolean(
+              !isMsgDeleted &&
+                !isFloatingSticker &&
+                !matchedLiveSticker &&
+                msg.mediaType !== 'audio' &&
+                msg.mediaType !== 'image' &&
+                msg.mediaType !== 'video'
+            );
+            const isSelected = selectedMessageIds.includes(msg.id);
+            const toggleSelectThis = () => {
+              setSelectedMessageIds(prev =>
+                prev.includes(msg.id) ? prev.filter(id => id !== msg.id) : [...prev, msg.id]
+              );
+            };
+            const renderDeliveryTicks = () => {
+              if (!isOwn) return null;
+              const isSeen =
+                allowReadReceipts &&
+                (msg.deliveryStatus === 'read' ||
+                  Boolean(msg.readBy && msg.readBy.some(id => id !== currentUserId)));
+              const isDelivered =
+                !isSeen &&
+                (msg.deliveryStatus === 'delivered' ||
+                  msg.deliveryStatus === 'read' ||
+                  (!msg.deliveryStatus && isContactOnline));
+
+              if (isSeen) {
+                return (
+                  <span title="Seen / Read (Double Blue Tick)" className="inline-flex items-center ml-0.5">
+                    <CheckCheck className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-sky-400 dark:text-sky-400 stroke-[2.5] drop-shadow-[0_0_3px_rgba(56,189,248,0.5)]" />
+                  </span>
+                );
+              }
+              if (isDelivered) {
+                return (
+                  <span title="Delivered, not seen yet (Double Grey Tick)" className="inline-flex items-center ml-0.5">
+                    <CheckCheck className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-neutral-800 dark:text-neutral-400 stroke-[2.2]" />
+                  </span>
+                );
+              }
+              return (
+                <span title="Sent (Single Tick)" className="inline-flex items-center ml-0.5">
+                  <Check className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-neutral-800 dark:text-neutral-400 stroke-[2.2]" />
+                </span>
+              );
+            };
+            const hasUserHeart = msg.reactions?.[currentUserId] === '❤️';
+
             return (
               <div
                 key={msg.id}
-                className={`flex flex-col group ${isOwn ? 'items-end' : 'items-start'}`}
+                onClick={() => {
+                  if (isSelectionMode) toggleSelectThis();
+                }}
+                className={`flex flex-col group rounded-xl transition-colors ${
+                  isOwn ? 'items-end' : 'items-start'
+                } ${
+                  isSelectionMode
+                    ? `cursor-pointer px-1.5 py-0.5 ${
+                        isSelected
+                          ? 'bg-[var(--accent-surface)]/55 ring-1 ring-[var(--accent-primary)]/50'
+                          : 'hover:bg-neutral-500/5'
+                      }`
+                    : ''
+                }`}
               >
-                {/* Quote Reply preview if present */}
-                {msg.replyToText && !isMsgDeleted && (
-                  <div
-                    className={`text-[10.5px] sm:text-[11px] px-2.5 sm:px-3 py-1 rounded-t-xl max-w-[82%] sm:max-w-sm truncate italic border-x border-t ${
-                      isOwn
-                        ? 'bg-[var(--accent-surface)] text-[var(--accent-primary)] border-[var(--accent-border)]'
-                        : 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--accent-border)]'
-                    }`}
-                  >
-                    ↳ Replying to: {msg.replyToText}
-                  </div>
-                )}
-
-                {/* Message Bubble (transparent/borderless for pure stickers) */}
-                <div
-                  className={`relative max-w-[84%] sm:max-w-md lg:max-w-lg xl:max-w-xl text-[12.5px] sm:text-[13px] leading-snug sm:leading-relaxed ${
-                    isFloatingSticker
-                      ? 'p-1 bg-transparent'
-                      : `p-2 sm:p-3 rounded-2xl shadow-md ${
-                          isMsgDeleted
-                            ? 'bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] italic rounded-2xl'
-                            : isOwn
-                            ? 'bg-gradient-to-br from-[var(--accent-surface)] to-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-main)] rounded-br-xs'
-                            : 'bg-[var(--bg-bubble-in)] border border-[var(--border-bubble-in)] text-[var(--text-main)] rounded-bl-xs'
-                        }`
-                  }`}
-                >
-                  {/* Incoming message: Show Sender's username tag */}
-                  {!isOwn && !isMsgDeleted && !isFloatingSticker && (
-                    <div className="mb-1 flex items-center gap-1 text-[10px] font-mono text-[var(--accent-primary)] font-bold">
-                      <span>@{chatUsername}</span>
-                    </div>
+                <div className={`flex items-start gap-1.5 max-w-full ${isOwn ? 'justify-end' : 'justify-start'}`}>
+                  {isSelectionMode && (
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        toggleSelectThis();
+                      }}
+                      aria-label={isSelected ? 'Deselect message' : 'Select message'}
+                      className={`mt-1.5 w-4 h-4 rounded-md border flex items-center justify-center shrink-0 cursor-pointer ${
+                        isSelected
+                          ? 'bg-[var(--accent-primary)] border-[var(--accent-primary)] text-black'
+                          : 'border-neutral-400/70 bg-black/20'
+                      }`}
+                    >
+                      {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                    </button>
                   )}
 
-                  {/* Deleted message indicator */}
-                  {isMsgDeleted ? (
-                    <div className="py-0.5 flex items-center gap-2 text-neutral-400 dark:text-neutral-500 italic select-none">
-                      <span className="text-sm opacity-70">🚫</span>
-                      <span className="text-xs">This message was deleted</span>
-                    </div>
-                  ) : parsedCreatedSticker && msg.mediaUrl ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setStickerTapTarget({
-                          type: 'media',
-                          kind: parsedCreatedSticker.kind,
-                          mediaUrl: msg.mediaUrl!,
-                          meta: parsedCreatedSticker.meta,
-                          senderLabel: isOwn ? 'You' : `@${chatUsername}`
-                        })
-                      }
-                      className="py-1 flex flex-col items-center cursor-pointer hover:scale-[1.03] active:scale-95 transition-transform focus:outline-none"
-                      title="Tap to save sticker to keyboard"
+                  <div className="flex flex-col min-w-0">
+                    {/* Quote Reply preview if present */}
+                    {msg.replyToText && !isMsgDeleted && (
+                      <div
+                        className={`text-[10.5px] sm:text-[11px] px-2.5 sm:px-3 py-1 rounded-t-xl max-w-[82%] sm:max-w-sm truncate italic border-x border-t ${
+                          isOwn
+                            ? 'bg-[var(--accent-surface)] text-[var(--accent-primary)] border-[var(--accent-border)]'
+                            : 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--accent-border)]'
+                        }`}
+                      >
+                        ↳ Replying to: {msg.replyToText}
+                      </div>
+                    )}
+
+                    {/* Message Bubble (compact single-line height for short text, borderless for pure stickers) */}
+                    <div
+                      className={`relative max-w-[84vw] sm:max-w-md lg:max-w-lg xl:max-w-xl text-[13px] leading-[1.35] ${
+                        isFloatingSticker
+                          ? 'p-1 bg-transparent'
+                          : `px-2.5 py-1.5 sm:px-3 sm:py-1.5 rounded-2xl shadow-md ${
+                              isMsgDeleted
+                                ? 'bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] italic rounded-2xl'
+                                : isOwn
+                                ? 'bg-gradient-to-br from-[var(--accent-surface)] to-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-main)] rounded-br-xs'
+                                : 'bg-[var(--bg-bubble-in)] border border-[var(--border-bubble-in)] text-[var(--text-main)] rounded-bl-xs'
+                            }`
+                      }`}
                     >
-                      <CreatedStickerView
-                        kind={parsedCreatedSticker.kind}
-                        mediaUrl={msg.mediaUrl}
-                        meta={parsedCreatedSticker.meta}
-                        size="md"
-                      />
-                    </button>
-                  ) : parsedCustomSticker ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setStickerTapTarget({
-                          type: 'builtin',
-                          sticker: parsedCustomSticker,
-                          senderLabel: isOwn ? 'You' : `@${chatUsername}`
-                        })
-                      }
-                      className="py-1 flex flex-col items-center cursor-pointer hover:scale-[1.03] active:scale-95 transition-transform focus:outline-none"
-                      title="Tap to save sticker to keyboard"
-                    >
-                      <StickerIllustration sticker={parsedCustomSticker} size="lg" />
-                    </button>
-                  ) : (
-                    <>
-                      {/* Media Attachment if present */}
-                      {msg.mediaType === 'image' && msg.mediaUrl && (
-                        <div className="mb-2 rounded-xl overflow-hidden max-h-64 border border-white/10 shadow-inner">
-                          <img
-                            src={msg.mediaUrl}
-                            alt="Attachment"
-                            className="w-full h-full object-cover"
+                      {/* Incoming message: compact Sender username tag */}
+                      {!isOwn && !isMsgDeleted && !isFloatingSticker && (
+                        <div className="mb-0.5 flex items-center gap-1 text-[9.5px] leading-none font-mono text-[var(--accent-primary)] font-bold">
+                          <span>@{chatUsername}</span>
+                        </div>
+                      )}
+
+                      {/* Deleted message indicator */}
+                      {isMsgDeleted ? (
+                        <div className="py-0.5 flex items-center gap-2 text-neutral-400 dark:text-neutral-500 italic select-none">
+                          <span className="text-sm opacity-70">🚫</span>
+                          <span className="text-xs">This message was deleted</span>
+                        </div>
+                      ) : parsedCreatedSticker && msg.mediaUrl ? (
+                        <button
+                          type="button"
+                          onClick={e => {
+                            if (isSelectionMode) return;
+                            e.stopPropagation();
+                            setStickerTapTarget({
+                              type: 'media',
+                              kind: parsedCreatedSticker.kind,
+                              mediaUrl: msg.mediaUrl!,
+                              meta: parsedCreatedSticker.meta,
+                              senderLabel: isOwn ? 'You' : `@${chatUsername}`
+                            });
+                          }}
+                          className="py-1 flex flex-col items-center cursor-pointer hover:scale-[1.03] active:scale-95 transition-transform focus:outline-none"
+                          title="Tap to save sticker to keyboard"
+                        >
+                          <CreatedStickerView
+                            kind={parsedCreatedSticker.kind}
+                            mediaUrl={msg.mediaUrl}
+                            meta={parsedCreatedSticker.meta}
+                            size="md"
                           />
+                        </button>
+                      ) : parsedCustomSticker ? (
+                        <button
+                          type="button"
+                          onClick={e => {
+                            if (isSelectionMode) return;
+                            e.stopPropagation();
+                            setStickerTapTarget({
+                              type: 'builtin',
+                              sticker: parsedCustomSticker,
+                              senderLabel: isOwn ? 'You' : `@${chatUsername}`
+                            });
+                          }}
+                          className="py-1 flex flex-col items-center cursor-pointer hover:scale-[1.03] active:scale-95 transition-transform focus:outline-none"
+                          title="Tap to save sticker to keyboard"
+                        >
+                          <StickerIllustration sticker={parsedCustomSticker} size="lg" />
+                        </button>
+                      ) : isCompactPlainText ? (
+                        <div className="flex flex-wrap items-end gap-x-2 gap-y-0.5">
+                          <p dir="auto" className="break-words select-text whitespace-pre-wrap leading-[1.35]">
+                            {msg.text}
+                          </p>
+                          <span className="ml-auto inline-flex items-center gap-1 text-[9px] font-mono text-neutral-500 dark:text-neutral-400 leading-none pb-[1px] shrink-0">
+                            {msg.isEdited && <span className="italic">edited</span>}
+                            <span>
+                              {new Date(msg.createdAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit'
+                              })}
+                            </span>
+                            {renderDeliveryTicks()}
+                          </span>
                         </div>
-                      )}
+                      ) : (
+                        <>
+                          {/* Media Attachment if present */}
+                          {msg.mediaType === 'image' && msg.mediaUrl && (
+                            <div className="mb-1.5 rounded-xl overflow-hidden max-h-64 border border-white/10 shadow-inner">
+                              <img
+                                src={msg.mediaUrl}
+                                alt="Attachment"
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                          )}
 
-                      {msg.mediaType === 'video' && msg.mediaUrl && (
-                        <div className="mb-2 rounded-xl overflow-hidden max-h-64 border border-white/10">
-                          <video src={msg.mediaUrl} controls className="w-full h-full" />
-                        </div>
-                      )}
+                          {msg.mediaType === 'video' && msg.mediaUrl && (
+                            <div className="mb-1.5 rounded-xl overflow-hidden max-h-64 border border-white/10">
+                              <video src={msg.mediaUrl} controls className="w-full h-full" />
+                            </div>
+                          )}
 
-                      {/* Voice Memo Player */}
-                      {msg.mediaType === 'audio' && (() => {
-                        const isOnceVoiceMsg = trimmedText.startsWith('[ONCE_VOICE]');
-                        const consumed = isOnceVoiceMsg
-                          ? chatStore.isOneTimeVoiceConsumed(msg.id, currentUserId, msg.reactions)
-                          : false;
-                        const wasStartedPreviously = isOnceVoiceMsg && !isOwn
-                          ? chatStore.wasOneTimeVoiceStarted(msg.id, currentUserId)
-                          : false;
-                        const listenedByPeer =
-                          isOnceVoiceMsg &&
-                          Boolean(
-                            msg.reactions &&
-                              Object.keys(msg.reactions).some(
-                                k => k.startsWith('__once_') && k !== `__once_${msg.senderId}`
-                              )
-                          );
-                        return (
-                          <div className="mb-1">
-                            <VoiceNoteBubble
-                              mediaUrl={consumed || wasStartedPreviously ? undefined : msg.mediaUrl}
-                              duration={msg.audioDuration || 7}
-                              isOwn={isOwn}
-                              isOneTime={isOnceVoiceMsg}
-                              isConsumed={consumed}
-                              wasStartedPreviously={wasStartedPreviously}
-                              recipientListened={listenedByPeer}
-                              onStartOnce={() => {
-                                chatStore.markOneTimeVoiceStarted(msg.id, currentUserId);
-                              }}
-                              onConsumeOnce={() => {
-                                chatStore.consumeOneTimeVoice(conversation.id, msg.id, currentUserId);
-                              }}
-                            />
-                          </div>
-                        );
-                      })()}
+                          {/* Voice Memo Player */}
+                          {msg.mediaType === 'audio' && (() => {
+                            const isOnceVoiceMsg = trimmedText.startsWith('[ONCE_VOICE]');
+                            const consumed = isOnceVoiceMsg
+                              ? chatStore.isOneTimeVoiceConsumed(msg.id, currentUserId, msg.reactions)
+                              : false;
+                            const wasStartedPreviously = isOnceVoiceMsg && !isOwn
+                              ? chatStore.wasOneTimeVoiceStarted(msg.id, currentUserId)
+                              : false;
+                            const listenedByPeer =
+                              isOnceVoiceMsg &&
+                              Boolean(
+                                msg.reactions &&
+                                  Object.keys(msg.reactions).some(
+                                    k => k.startsWith('__once_') && k !== `__once_${msg.senderId}`
+                                  )
+                              );
+                            return (
+                              <div className="mb-1">
+                                <VoiceNoteBubble
+                                  mediaUrl={consumed || wasStartedPreviously ? undefined : msg.mediaUrl}
+                                  duration={msg.audioDuration || 7}
+                                  isOwn={isOwn}
+                                  isOneTime={isOnceVoiceMsg}
+                                  isConsumed={consumed}
+                                  wasStartedPreviously={wasStartedPreviously}
+                                  recipientListened={listenedByPeer}
+                                  onStartOnce={() => {
+                                    chatStore.markOneTimeVoiceStarted(msg.id, currentUserId);
+                                  }}
+                                  onConsumeOnce={() => {
+                                    chatStore.consumeOneTimeVoice(conversation.id, msg.id, currentUserId);
+                                  }}
+                                />
+                              </div>
+                            );
+                          })()}
 
-                      {/* Text or Live Emoji Content */}
-                      {msg.mediaType !== 'audio' && (() => {
-                        const matchedLiveSticker = LIVE_STICKERS.find(s => s.emoji === trimmedText);
-                        if (matchedLiveSticker) {
-                          return (
+                          {/* Live Sticker Content */}
+                          {matchedLiveSticker && (
                             <div className="py-1 flex items-center gap-2">
                               <span className="text-4xl sm:text-5xl">
                                 {matchedLiveSticker.emoji}
                               </span>
                             </div>
-                          );
-                        }
-                        return <p className="break-words select-text whitespace-pre-wrap">{msg.text}</p>;
+                          )}
+                        </>
+                      )}
+
+                      {/* Standard Footer for media / voice / deleted / stickers */}
+                      {!isCompactPlainText && (
+                        <div className="mt-0.5 flex items-center justify-end gap-1 text-[9px] font-mono text-neutral-500 dark:text-neutral-400 leading-none">
+                          {msg.isEdited && <span className="italic mr-1">edited</span>}
+                          <span>
+                            {new Date(msg.createdAt).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit'
+                            })}
+                          </span>
+                          {renderDeliveryTicks()}
+                        </div>
+                      )}
+
+                      {/* Reactions badge (ignores internal __once_ playback flags) */}
+                      {msg.reactions && (() => {
+                        const visibleReactions = Object.entries(msg.reactions).filter(
+                          ([k]) => !k.startsWith('__once_')
+                        );
+                        if (visibleReactions.length === 0) return null;
+                        return (
+                          <div className="absolute -bottom-2.5 right-2 flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--accent-border)] text-[10px] shadow-sm">
+                            {Array.from(new Set(visibleReactions.map(([, emoji]) => emoji))).map((emoji, idx) => (
+                              <span key={idx}>{emoji}</span>
+                            ))}
+                            <span className="text-[9px] text-neutral-400 font-mono ml-0.5">
+                              {visibleReactions.length}
+                            </span>
+                          </div>
+                        );
                       })()}
-                    </>
-                  )}
-
-                {/* Footer: Timestamp, Edited badge, Read receipts with 1-tick / 2-tick / blue-tick */}
-                <div className="mt-1 flex items-center justify-end gap-1 text-[9px] font-mono text-neutral-500 dark:text-neutral-400">
-                  {msg.isEdited && <span className="italic mr-1">edited</span>}
-                  <span>
-                    {new Date(msg.createdAt).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit'
-                    })}
-                  </span>
-                  {isOwn && (() => {
-                    const isSeen =
-                      allowReadReceipts &&
-                      (msg.deliveryStatus === 'read' ||
-                        Boolean(msg.readBy && msg.readBy.some(id => id !== currentUserId)));
-                    const isDelivered =
-                      !isSeen &&
-                      (msg.deliveryStatus === 'delivered' ||
-                        msg.deliveryStatus === 'read' ||
-                        (!msg.deliveryStatus && isContactOnline));
-
-                    if (isSeen) {
-                      return (
-                        <span title="Seen / Read (Double Blue Tick)" className="flex items-center ml-0.5">
-                          <CheckCheck className="w-3.5 h-3.5 text-sky-400 dark:text-sky-400 stroke-[2.5] drop-shadow-[0_0_3px_rgba(56,189,248,0.5)]" />
-                        </span>
-                      );
-                    }
-                    if (isDelivered) {
-                      return (
-                        <span title="Delivered, not seen yet (Double Grey Tick)" className="flex items-center ml-0.5">
-                          <CheckCheck className="w-3.5 h-3.5 text-neutral-800 dark:text-neutral-400 stroke-[2.2]" />
-                        </span>
-                      );
-                    }
-                    return (
-                      <span title="Sent (Single Tick)" className="flex items-center ml-0.5">
-                        <Check className="w-3.5 h-3.5 text-neutral-800 dark:text-neutral-400 stroke-[2.2]" />
-                      </span>
-                    );
-                  })()}
+                    </div>
+                  </div>
                 </div>
 
-                {/* Reactions badge (ignores internal __once_ playback flags) */}
-                {msg.reactions && (() => {
-                  const visibleReactions = Object.entries(msg.reactions).filter(
-                    ([k]) => !k.startsWith('__once_')
-                  );
-                  if (visibleReactions.length === 0) return null;
-                  return (
-                    <div className="absolute -bottom-2.5 right-2 flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--accent-border)] text-[10px] shadow-sm">
-                      {Array.from(new Set(visibleReactions.map(([, emoji]) => emoji))).map((emoji, idx) => (
-                        <span key={idx}>{emoji}</span>
-                      ))}
-                      <span className="text-[9px] text-neutral-400 font-mono ml-0.5">
-                        {visibleReactions.length}
-                      </span>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              {/* Message Actions: Always accessible on touchscreens, hover-reveal on desktop */}
-              <div className="opacity-90 md:opacity-0 md:group-hover:opacity-100 flex items-center gap-1 sm:gap-1.5 mt-1 sm:mt-1.5 transition-opacity">
-                {!isMsgDeleted && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => handleReaction(msg.id, '❤️')}
-                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-[11px] sm:text-xs shadow-sm flex items-center justify-center"
-                      title="Heart"
-                    >
-                      ❤️
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleReaction(msg.id, '👍')}
-                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-[11px] sm:text-xs shadow-sm flex items-center justify-center"
-                      title="Like"
-                    >
-                      👍
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleReaction(msg.id, '🔥')}
-                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform text-[11px] sm:text-xs shadow-sm flex items-center justify-center"
-                      title="Fire"
-                    >
-                      🔥
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setReactionPickerMessageId(msg.id)}
-                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform shadow-sm flex items-center justify-center cursor-pointer"
-                      title="More Emoji Reactions"
-                      aria-label="Choose any emoji reaction"
-                    >
-                      <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setReplyingTo(msg)}
-                      className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] p-1 sm:p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-primary)] shadow-sm transition-all flex items-center justify-center"
-                      title="Reply"
-                    >
-                      <CornerUpLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                    </button>
-                    {isOwn && msg.mediaType !== 'audio' && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingMessage(msg);
-                          setInputText(msg.text);
-                        }}
-                        className="min-w-[28px] min-h-[28px] sm:min-w-[32px] sm:min-h-[32px] p-1 sm:p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--text-main)] hover:border-[var(--accent-primary)] shadow-sm transition-all flex items-center justify-center"
-                        title="Edit"
-                      >
-                        <Edit2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                      </button>
+                {/* Message Actions: 1 Heart + Plus Emoji Picker + Reply + Edit + Delete (with Select inside Delete) */}
+                {!isSelectionMode && (
+                  <div className="opacity-90 md:opacity-0 md:group-hover:opacity-100 flex items-center gap-1 sm:gap-1.5 mt-0.5 sm:mt-1 transition-opacity">
+                    {!isMsgDeleted && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleReaction(msg.id, '❤️')}
+                          className={`min-w-[26px] min-h-[26px] sm:min-w-[30px] sm:min-h-[30px] px-1.5 rounded-lg border hover:scale-110 transition-transform text-[11px] sm:text-xs shadow-sm flex items-center justify-center cursor-pointer ${
+                            hasUserHeart
+                              ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)]'
+                              : 'bg-[var(--bg-card)] border-[var(--accent-border)] hover:border-[var(--accent-primary)]'
+                          }`}
+                          title="Heart"
+                        >
+                          ❤️
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setReactionPickerMessageId(msg.id)}
+                          className="min-w-[26px] min-h-[26px] sm:min-w-[30px] sm:min-h-[30px] px-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:scale-110 transition-transform shadow-sm flex items-center justify-center cursor-pointer"
+                          title="More Emoji Reactions"
+                          aria-label="Choose any emoji reaction"
+                        >
+                          <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setReplyingTo(msg)}
+                          className="min-w-[26px] min-h-[26px] sm:min-w-[30px] sm:min-h-[30px] p-1 sm:p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-primary)] shadow-sm transition-all flex items-center justify-center cursor-pointer"
+                          title="Reply"
+                        >
+                          <CornerUpLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                        </button>
+                        {isOwn && msg.mediaType !== 'audio' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingMessage(msg);
+                              setInputText(msg.text);
+                              messageTextareaRef.current?.focus();
+                            }}
+                            className="min-w-[26px] min-h-[26px] sm:min-w-[30px] sm:min-h-[30px] p-1 sm:p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-[var(--text-main)] hover:border-[var(--accent-primary)] shadow-sm transition-all flex items-center justify-center cursor-pointer"
+                            title="Edit"
+                          >
+                            <Edit2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                          </button>
+                        )}
+                      </>
                     )}
-                  </>
+                    {/* Delete button: opens Delete for Everyone, Delete for Me, or Select Multiple */}
+                    <button
+                      type="button"
+                      onClick={() => setMessageToDelete(msg)}
+                      className="min-w-[26px] min-h-[26px] sm:min-w-[30px] sm:min-h-[30px] p-1 sm:p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-rose-400 hover:border-rose-400 shadow-sm transition-all cursor-pointer flex items-center justify-center"
+                      title="Delete or Select Messages"
+                    >
+                      <Trash2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                    </button>
+                  </div>
                 )}
-                {/* Delete button: opens Delete for Everyone vs Delete for Me */}
-                <button
-                  type="button"
-                  onClick={() => setMessageToDelete(msg)}
-                  className="min-w-[32px] min-h-[32px] p-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--text-muted)] hover:text-rose-400 hover:border-rose-400 shadow-sm transition-all cursor-pointer flex items-center justify-center"
-                  title="Delete message"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+              </div>
+            );
+          })}
+
+        {/* Live Typing Bubble inside Chat Stream */}
+        {(() => {
+          const streamTypers =
+            isSelfChat || conversation.isBlocked
+              ? []
+              : chatStore.getTypingUsers(conversation.id, currentUserId);
+          if (streamTypers.length === 0) return null;
+          return (
+            <div className="flex items-start pt-0.5">
+              <div className="px-3 py-1.5 rounded-2xl rounded-bl-xs bg-[var(--bg-bubble-in)] border border-emerald-500/40 shadow-sm flex items-center gap-2 text-xs text-emerald-500 dark:text-emerald-400 font-medium">
+                <span className="inline-flex items-center gap-1 shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-current animate-bounce" style={{ animationDelay: '0ms' }} />
+                  <span className="w-1.5 h-1.5 rounded-full bg-current animate-bounce" style={{ animationDelay: '150ms' }} />
+                  <span className="w-1.5 h-1.5 rounded-full bg-current animate-bounce" style={{ animationDelay: '300ms' }} />
+                </span>
+                <span>
+                  {conversation.isGroup
+                    ? `${streamTypers[0].name} is typing...`
+                    : `${chatTitle} is typing...`}
+                </span>
               </div>
             </div>
           );
-        })}
+        })()}
+
         <div ref={messagesEndRef} />
         </div>
       </div>
@@ -1800,7 +2037,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               ref={messageTextareaRef}
               rows={1}
               value={inputText}
-              onChange={e => setInputText(e.target.value)}
+              onChange={e => handleComposerTextChange(e.target.value)}
+              onBlur={() => stopLocalTypingSignal()}
               onKeyDown={e => {
                 if (
                   e.key === 'Enter' &&
@@ -2636,6 +2874,27 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 </div>
                 <span className="text-xs font-mono">👤</span>
               </button>
+
+              {/* Option 3: Select Multiple Messages to Delete Together */}
+              <button
+                type="button"
+                onClick={() => {
+                  const initialId = messageToDelete.id;
+                  setMessageToDelete(null);
+                  setIsSelectionMode(true);
+                  setSelectedMessageIds([initialId]);
+                }}
+                className="w-full min-h-[48px] p-3 rounded-xl bg-[var(--accent-surface)]/65 hover:bg-[var(--accent-surface)] text-[var(--text-main)] border border-[var(--accent-primary)]/50 font-semibold text-xs flex items-center justify-between transition-all active:scale-98 cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5">
+                  <CheckSquare className="w-4 h-4 shrink-0 text-[var(--accent-primary)]" />
+                  <div className="text-left">
+                    <p className="leading-none text-[var(--accent-primary)]">Select Multiple Messages</p>
+                    <p className="text-[10px] text-[var(--text-muted)] font-normal mt-1">Select more messages and delete together</p>
+                  </div>
+                </div>
+                <span className="text-xs font-mono text-[var(--accent-primary)]">☑️</span>
+              </button>
             </div>
 
             <div className="pt-1">
@@ -2647,6 +2906,89 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 Cancel
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Multi-Select Delete Modal */}
+      {isBulkDeleteModalOpen && selectedMessageIds.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-sm"
+          onClick={() => setIsBulkDeleteModalOpen(false)}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl bg-[var(--bg-sidebar)] border-t sm:border border-[var(--accent-border)] p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] gold-glow shadow-2xl space-y-4 text-[var(--text-main)]"
+          >
+            <div className="sm:hidden w-10 h-1 rounded-full bg-neutral-400/40 mx-auto -mt-1" />
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-500/10 border border-rose-500/30 flex items-center justify-center text-rose-500 shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-[var(--text-main)]">
+                  Delete {selectedMessageIds.length} Messages?
+                </h3>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Choose how to remove the selected messages:
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 pt-1">
+              {selectedMessageIds.every(id => {
+                const m = messages.find(x => x.id === id);
+                return m && m.senderId === currentUserId;
+              }) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    chatStore.deleteMessagesForEveryone(conversation.id, selectedMessageIds);
+                    setIsBulkDeleteModalOpen(false);
+                    setSelectedMessageIds([]);
+                    setIsSelectionMode(false);
+                  }}
+                  className="w-full min-h-[48px] p-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center justify-between transition-all shadow-md cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Trash2 className="w-4 h-4 shrink-0" />
+                    <div className="text-left">
+                      <p className="leading-none">Delete for Everyone ({selectedMessageIds.length})</p>
+                      <p className="text-[10px] text-white/80 font-normal mt-1">Deletes for both sender and receiver</p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-mono">👥</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  chatStore.deleteMessagesForMe(conversation.id, selectedMessageIds, currentUserId);
+                  setIsBulkDeleteModalOpen(false);
+                  setSelectedMessageIds([]);
+                  setIsSelectionMode(false);
+                }}
+                className="w-full min-h-[48px] p-3 rounded-xl bg-[var(--bg-sidebar)] hover:bg-[var(--accent-surface)] text-[var(--text-main)] border border-[var(--accent-border)] font-semibold text-xs flex items-center justify-between transition-all cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5">
+                  <Trash2 className="w-4 h-4 shrink-0 text-[var(--text-muted)]" />
+                  <div className="text-left">
+                    <p className="leading-none">Delete for Me ({selectedMessageIds.length})</p>
+                    <p className="text-[10px] text-[var(--text-muted)] font-normal mt-1">Deletes only from your chat screen</p>
+                  </div>
+                </div>
+                <span className="text-xs font-mono">👤</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsBulkDeleteModalOpen(false)}
+              className="w-full min-h-[44px] py-2.5 rounded-xl border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[var(--text-muted)] hover:text-[var(--text-main)] text-xs font-semibold transition-all cursor-pointer"
+            >
+              Cancel
+            </button>
           </div>
         </div>
       )}

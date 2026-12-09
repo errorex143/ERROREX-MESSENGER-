@@ -69,6 +69,10 @@ export function getSelfConversationId(uid: string): string {
   return getDeterministicDirectConversationId(uid || 'user', `${uid || 'user'}::self_you`);
 }
 
+export function getDeterministicFriendshipId(uidA: string, uidB: string): string {
+  return getDeterministicDirectConversationId(`friend::${uidA}`, `friend::${uidB}`);
+}
+
 export function isLegacyTestAccount(uid?: string, username?: string, displayName?: string): boolean {
   const u = (uid || '').toLowerCase();
   const un = (username || '').toLowerCase();

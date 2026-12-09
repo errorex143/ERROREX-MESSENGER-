@@ -99,7 +99,7 @@ const CodeBlock: React.FC<{ language: string; code: string }> = ({ language, cod
   };
 
   return (
-    <div className="my-3 rounded-xl overflow-hidden border border-neutral-300 dark:border-white/10 bg-[#0B0C10] text-neutral-100 shadow-sm">
+    <div className="my-2 rounded-xl overflow-hidden border border-neutral-300 dark:border-white/10 bg-[#0B0C10] text-neutral-100 shadow-sm">
       <div className="flex items-center justify-between px-3.5 py-1.5 bg-white/[0.04] border-b border-white/10 text-[10px] font-mono text-neutral-400">
         <span className="uppercase tracking-wider">{language || 'code'}</span>
         <button
@@ -141,7 +141,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => 
   }
 
   return (
-    <div className="space-y-3 text-[13.5px] sm:text-[14px] leading-[1.72] text-[var(--text-main)] select-text max-w-full sm:max-w-[70ch] min-w-0 break-words tracking-[0.005em]">
+    <div className="space-y-1.5 text-[13px] sm:text-[13.5px] leading-[1.45] text-[var(--text-main)] select-text max-w-full sm:max-w-[70ch] min-w-0 break-words tracking-[0.005em]">
       {segments.map((seg, sIdx) => {
         if (seg.type === 'code') {
           return <CodeBlock key={sIdx} language={seg.lang || 'code'} code={seg.content} />;
@@ -157,7 +157,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => 
           if (!listItems) return;
           if (listItems.ordered) {
             blocks.push(
-              <ol key={`${keyPrefix}-ol`} dir="auto" className="list-decimal pl-5 space-y-1.5 my-1.5 marker:text-[var(--accent-primary)] marker:font-semibold">
+              <ol key={`${keyPrefix}-ol`} dir="auto" className="list-decimal pl-5 space-y-1 my-1 marker:text-[var(--accent-primary)] marker:font-semibold">
                 {listItems.items.map((item, i) => (
                   <li key={i} className="pl-1">
                     {renderInline(item)}
@@ -167,7 +167,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => 
             );
           } else {
             blocks.push(
-              <ul key={`${keyPrefix}-ul`} dir="auto" className="list-disc pl-5 space-y-1.5 my-1.5 marker:text-[var(--accent-primary)]">
+              <ul key={`${keyPrefix}-ul`} dir="auto" className="list-disc pl-5 space-y-1 my-1 marker:text-[var(--accent-primary)]">
                 {listItems.items.map((item, i) => (
                   <li key={i} className="pl-1">
                     {renderInline(item)}
@@ -185,7 +185,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => 
             <blockquote
               key={`${keyPrefix}-bq`}
               dir="auto"
-              className="px-4 py-3 rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] text-[var(--text-main)] italic space-y-1.5 my-1.5"
+              className="px-3 py-2 rounded-xl bg-[var(--accent-surface)] border border-[var(--accent-border)] text-[var(--text-main)] italic space-y-1 my-1"
             >
               {quoteLines.map((ql, qi) => (
                 <p key={qi} dir="auto" className={rtlTextClass(ql)}>
@@ -257,7 +257,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => 
             flushQuote(`${sIdx}-${idx}`);
             flushTable(`${sIdx}-${idx}`);
             blocks.push(
-              <hr key={`${sIdx}-${idx}-hr`} className="my-2.5 border-t border-[var(--accent-border)] opacity-60" />
+              <hr key={`${sIdx}-${idx}-hr`} className="my-1.5 border-t border-[var(--accent-border)] opacity-60" />
             );
             return;
           }
@@ -287,10 +287,10 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content }) => 
             const text = headingMatch[2];
             const sizeClass =
               level === 1
-                ? 'text-base sm:text-[17px] font-bold text-[var(--text-main)] pt-1.5 tracking-tight'
+                ? 'text-[15px] sm:text-base font-bold text-[var(--text-main)] pt-0.5 tracking-tight'
                 : level === 2
-                ? 'text-[15px] font-bold text-[var(--text-main)] pt-1.5 tracking-tight'
-                : 'text-[14px] font-semibold text-[var(--accent-primary)] pt-1';
+                ? 'text-[14px] sm:text-[14.5px] font-bold text-[var(--text-main)] pt-0.5 tracking-tight'
+                : 'text-[13px] sm:text-[13.5px] font-semibold text-[var(--accent-primary)] pt-0.5';
             blocks.push(
               <div key={`${sIdx}-${idx}-h`} dir="auto" className={`${sizeClass} ${rtlTextClass(text)}`}>
                 {renderInline(text)}
