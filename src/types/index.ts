@@ -96,8 +96,11 @@ export interface Conversation {
     }
   >;
   isGroup: boolean;
+  isPersonalGroup?: boolean;
   groupName?: string;
+  groupDescription?: string;
   groupPhoto?: string;
+  ownerId?: string;
   adminIds?: string[];
   lastMessageText?: string;
   lastMessageSenderId?: string;

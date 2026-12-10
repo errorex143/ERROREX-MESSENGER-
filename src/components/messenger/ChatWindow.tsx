@@ -76,7 +76,9 @@ import {
   Upload,
   RotateCcw,
   Plus,
-  CheckSquare
+  CheckSquare,
+  LogOut,
+  Search
 } from 'lucide-react';
 
 const HERALDIC_AVATARS = [
@@ -102,6 +104,7 @@ interface ChatWindowProps {
   currentUserId: string;
   currentUserName: string;
   onCloseMobileChat?: () => void;
+  alwaysShowBackButton?: boolean;
 }
 
 // WhatsApp-style Voice Note Player component (supports regular & strict 1x One-Time voice notes)
@@ -358,7 +361,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   conversation,
   currentUserId,
   currentUserName,
-  onCloseMobileChat
+  onCloseMobileChat,
+  alwaysShowBackButton = false
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
     chatStore.getMessages(conversation.id)
@@ -419,6 +423,17 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const chatMenuRef = useRef<HTMLDivElement>(null);
   const wallpaperFileRef = useRef<HTMLInputElement>(null);
 
+  // In-chat Group Info & Editor state
+  const [isGroupEditing, setIsGroupEditing] = useState(false);
+  const [groupEditName, setGroupEditName] = useState('');
+  const [groupEditDesc, setGroupEditDesc] = useState('');
+  const [groupEditPhoto, setGroupEditPhoto] = useState('');
+  const [groupEditMemberIds, setGroupEditMemberIds] = useState<string[]>([]);
+  const [groupFriendSearch, setGroupFriendSearch] = useState('');
+  const [groupDeleteConfirm, setGroupDeleteConfirm] = useState(false);
+  const [groupCropSrc, setGroupCropSrc] = useState<string | null>(null);
+  const groupPhotoInputRef = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
     const saved = getChatWallpaper(conversation.id);
     setWallpaperConfig(saved);
@@ -432,6 +447,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setIsSelectionMode(false);
     setSelectedMessageIds([]);
     setIsBulkDeleteModalOpen(false);
+    setIsGroupEditing(false);
+    setGroupDeleteConfirm(false);
   }, [conversation.id]);
 
   useEffect(() => {
@@ -632,12 +649,22 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   }, [conversation.id, currentUserId, currentUserName]);
 
   const isSelfChat = chatStore.isSelfConversation(conversation, currentUserId);
+  const isPersonalGroup = chatStore.isPersonalGroup(conversation, currentUserId);
+  const isSoloGroup = Boolean(conversation.isGroup && conversation.participants.length <= 1);
+  const isGroupAdmin = Boolean(
+    conversation.isGroup &&
+      (conversation.ownerId === currentUserId ||
+        (Array.isArray(conversation.adminIds) && conversation.adminIds.includes(currentUserId)) ||
+        isPersonalGroup)
+  );
   const otherParticipantId = isSelfChat
     ? currentUserId
     : conversation.participants.find(p => p !== currentUserId) || conversation.participants[0] || '';
 
   const chatUsername = conversation.isGroup
-    ? 'group'
+    ? isSoloGroup
+      ? 'Only You'
+      : `${conversation.participants.length} members`
     : isSelfChat
     ? userProfile?.username || storedProfile.username || 'you'
     : conversation.participantDetails?.[otherParticipantId]?.username || 'contact';
@@ -771,6 +798,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const rawBio = isSelfChat
     ? userProfile?.bio || storedProfile.bio || 'Personal Space · Message Yourself'
+    : conversation.isGroup
+    ? conversation.groupDescription ||
+      (isPersonalGroup
+        ? 'Private Personal Group · Save notes, media & invite friends anytime'
+        : 'Encrypted Group Circle · Sovereign Multi-Member Chat')
     : liveProfile?.bio ||
       otherDetail?.bio ||
       contactItem?.bio ||
@@ -810,6 +842,155 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length]);
 
+  const openGroupInfoModal = (startInEditMode = false) => {
+    setGroupEditName(conversation.groupName || 'Group Conversation');
+    setGroupEditDesc(conversation.groupDescription || '');
+    setGroupEditPhoto(conversation.groupPhoto || '');
+    setGroupEditMemberIds(conversation.participants.filter(p => p !== currentUserId));
+    setGroupFriendSearch('');
+    setGroupDeleteConfirm(false);
+    setIsGroupEditing(Boolean(startInEditMode && isGroupAdmin));
+    setIsContactInfoOpen(true);
+  };
+
+  const handleGroupDpPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onloadend = () => {
+      setGroupCropSrc(reader.result as string);
+    };
+  };
+
+  const getAvailableGroupMembersPool = (): UserProfile[] => {
+    const friendIdSet = new Set<string>();
+    friendshipsList.forEach(f => {
+      const users = Array.isArray(f.users) ? f.users : [f.user1Id, f.user2Id].filter(Boolean);
+      if (users.includes(currentUserId)) {
+        const other = users.find(u => u && u !== currentUserId);
+        if (other) friendIdSet.add(other);
+      }
+    });
+
+    const poolMap = new Map<string, UserProfile>();
+    directoryProfiles.forEach(p => {
+      if (!p.uid || p.uid === currentUserId) return;
+      if (
+        friendIdSet.has(p.uid) ||
+        isPermanentOwnerAccount(p) ||
+        conversation.participants.includes(p.uid)
+      ) {
+        poolMap.set(p.uid, p);
+      }
+    });
+
+    conversation.participants.forEach(pid => {
+      if (pid === currentUserId || poolMap.has(pid)) return;
+      const d = conversation.participantDetails?.[pid];
+      poolMap.set(pid, {
+        uid: pid,
+        displayName: d?.displayName || 'Member',
+        username: d?.username || 'member',
+        photoURL: d?.photoURL || '',
+        bio: d?.bio || '',
+        isOnline: false,
+        lastSeen: '',
+        createdAt: '',
+        updatedAt: '',
+        isPermanentOwner: d?.isPermanentOwner
+      });
+    });
+
+    return Array.from(poolMap.values()).sort((a, b) => {
+      const aOwner = isPermanentOwnerAccount(a);
+      const bOwner = isPermanentOwnerAccount(b);
+      if (aOwner && !bOwner) return -1;
+      if (!aOwner && bOwner) return 1;
+      return (a.displayName || '').localeCompare(b.displayName || '');
+    });
+  };
+
+  const handleSaveGroupChanges = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!conversation.isGroup || !groupEditName.trim()) return;
+
+    const nextParticipants = Array.from(new Set([currentUserId, ...groupEditMemberIds]));
+    const nextDetails: Record<string, any> = {};
+    const myProf = userProfile || storedProfile;
+    const actorName = myProf?.displayName || currentUserName || 'Admin';
+
+    nextDetails[currentUserId] = {
+      ...(conversation.participantDetails?.[currentUserId] || {}),
+      displayName: actorName,
+      username: myProf?.username || 'admin',
+      photoURL: myProf?.photoURL || '',
+      isPermanentOwner: isPermanentOwnerAccount(myProf)
+    };
+
+    nextParticipants.forEach(pid => {
+      if (pid === currentUserId) return;
+      const fromDir = directoryProfiles.find(p => p.uid === pid);
+      const prevDetail = conversation.participantDetails?.[pid];
+      nextDetails[pid] = {
+        ...(prevDetail || {}),
+        displayName: fromDir?.displayName || prevDetail?.displayName || 'Member',
+        username: fromDir?.username || prevDetail?.username || 'member',
+        photoURL: fromDir?.photoURL || prevDetail?.photoURL || '',
+        bio: fromDir?.bio || prevDetail?.bio || 'Available on ERROREX',
+        isPermanentOwner: fromDir
+          ? isPermanentOwnerAccount(fromDir)
+          : prevDetail?.isPermanentOwner
+      };
+    });
+
+    const trimmedName = groupEditName.trim();
+    const nameChanged = trimmedName !== (conversation.groupName || '');
+    const photoChanged = groupEditPhoto !== (conversation.groupPhoto || '');
+    const membersChanged =
+      nextParticipants.length !== conversation.participants.length ||
+      nextParticipants.some(p => !conversation.participants.includes(p));
+
+    const systemNote = nameChanged
+      ? `${actorName} changed group name to "${trimmedName}"`
+      : photoChanged
+      ? `${actorName} updated the group DP`
+      : membersChanged
+      ? `${actorName} updated group members (${nextParticipants.length} total)`
+      : undefined;
+
+    chatStore.updateGroupConversation(conversation.id, {
+      groupName: trimmedName,
+      groupDescription: groupEditDesc.trim(),
+      groupPhoto: groupEditPhoto,
+      isPersonalGroup: conversation.isPersonalGroup || nextParticipants.length <= 1,
+      participants: nextParticipants,
+      participantDetails: nextDetails,
+      systemNote,
+      actorName
+    });
+
+    setIsGroupEditing(false);
+  };
+
+  const handleConfirmDeleteOrLeaveGroup = () => {
+    if (!conversation.isGroup) return;
+    if (isGroupAdmin) {
+      chatStore.deleteConversation(conversation.id);
+    } else {
+      const myProf = userProfile || storedProfile;
+      chatStore.leaveGroupConversation(
+        conversation.id,
+        currentUserId,
+        myProf?.displayName || currentUserName
+      );
+    }
+    setGroupDeleteConfirm(false);
+    setIsContactInfoOpen(false);
+    onCloseMobileChat?.();
+  };
+
   const stopLocalTypingSignal = () => {
     if (typingStopTimerRef.current) {
       clearTimeout(typingStopTimerRef.current);
@@ -821,7 +1002,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const handleComposerTextChange = (nextVal: string) => {
     setInputText(nextVal);
-    if (isSelfChat || conversation.isBlocked || !isAcceptedFriend) return;
+    if (isSelfChat || isSoloGroup || conversation.isBlocked || !isAcceptedFriend) return;
     if (!nextVal.trim()) {
       stopLocalTypingSignal();
       return;
@@ -1068,9 +1249,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       {/* Top Header: Contact Details, Live Net Status, and Encrypted Badge */}
       <div className="py-2 px-2 sm:px-4 bg-[var(--bg-sidebar)] border-b border-[var(--accent-border)] flex items-center justify-between gap-1.5 sm:gap-2 relative z-30 shrink-0 shadow-sm">
         <div
-          onClick={() => setIsContactInfoOpen(true)}
+          onClick={() => openGroupInfoModal(false)}
           className="flex items-center gap-1.5 sm:gap-3 cursor-pointer group flex-1 min-w-0"
-          title="Click to view Contact Profile & Info"
+          title={conversation.isGroup ? 'Click to view or edit Group Info' : 'Click to view Contact Profile & Info'}
         >
           {onCloseMobileChat && (
             <button
@@ -1079,9 +1260,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 e.stopPropagation();
                 onCloseMobileChat();
               }}
-              aria-label="Back to conversations"
-              className="md:hidden w-8 h-8 flex items-center justify-center rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] shadow-sm shrink-0"
-              title="Back to conversations"
+              aria-label={alwaysShowBackButton ? 'Back to Groups' : 'Back to conversations'}
+              className={`${alwaysShowBackButton ? 'flex' : 'md:hidden flex'} w-8 h-8 items-center justify-center rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-[var(--accent-primary)] hover:border-[var(--accent-primary)] shadow-sm shrink-0 cursor-pointer`}
+              title={alwaysShowBackButton ? 'Back to Groups' : 'Back to conversations'}
             >
               <ArrowLeft className="w-3.5 h-3.5" />
             </button>
@@ -1124,9 +1305,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   You
                 </span>
               )}
+              {isPersonalGroup && (
+                <span className="px-1.5 py-[1px] rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[8.5px] font-bold text-[var(--accent-primary)] uppercase tracking-wider shrink-0">
+                  Personal
+                </span>
+              )}
               {isTargetPermanentOwner && <OwnerBadge compact />}
-              <span className="text-[9.5px] sm:text-[10px] font-mono text-[var(--accent-primary)] truncate shrink-0 max-w-[70px] sm:max-w-[130px]">
-                @{chatUsername}
+              <span className="text-[9.5px] sm:text-[10px] font-mono text-[var(--accent-primary)] truncate shrink-0 max-w-[85px] sm:max-w-[130px]">
+                {conversation.isGroup ? chatUsername : `@${chatUsername}`}
               </span>
               {conversation.isBlocked && (
                 <span className="px-1.5 py-0.5 rounded-full text-[8.5px] sm:text-[9px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/40 uppercase tracking-wider shrink-0">
@@ -1138,7 +1324,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             <div className="flex items-center gap-1 sm:gap-1.5 text-[9.5px] sm:text-[10px] min-w-0">
               {(() => {
                 const liveTypers =
-                  isSelfChat || conversation.isBlocked
+                  isSelfChat || isSoloGroup || conversation.isBlocked
                     ? []
                     : chatStore.getTypingUsers(conversation.id, currentUserId);
                 if (liveTypers.length > 0) {
@@ -1161,6 +1347,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                       <span className="text-[var(--accent-primary)] font-medium truncate">
                         Message yourself · Personal Cloud
                       </span>
+                    ) : conversation.isGroup ? (
+                      <span className="text-[var(--text-muted)] truncate">
+                        {isSoloGroup
+                          ? conversation.groupDescription || 'Private Personal Group · Only You'
+                          : conversation.groupDescription || `${conversation.participants.length} members · Encrypted Group`}
+                      </span>
                     ) : allowOnline ? (
                       <span
                         className="flex items-center gap-1 font-mono shrink-0"
@@ -1177,8 +1369,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         )}
                       </span>
                     ) : null}
-                    {!isSelfChat && allowOnline && visibleBio && <span className="text-neutral-500 shrink-0">·</span>}
-                    {!isSelfChat && (visibleBio ? (
+                    {!isSelfChat && !conversation.isGroup && allowOnline && visibleBio && <span className="text-neutral-500 shrink-0">·</span>}
+                    {!isSelfChat && !conversation.isGroup && (visibleBio ? (
                       <span className="text-[var(--text-muted)] truncate">{visibleBio}</span>
                     ) : !allowOnline ? (
                       <span className="text-neutral-500 font-mono truncate">Privacy active</span>
@@ -1190,14 +1382,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           </div>
         </div>
 
-        {/* Header Right: Encrypted Badge + In-Chat 3-Dot Menu (Wallpaper, Select, Clear Chat, Block, Mute, Info) */}
+        {/* Header Right: Encrypted Badge + In-Chat 3-Dot Menu */}
         <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setIsContactInfoOpen(true)}
-            aria-label="Contact info & encryption"
+            onClick={() => openGroupInfoModal(false)}
+            aria-label={conversation.isGroup ? 'Group info & settings' : 'Contact info & encryption'}
             className="w-8 h-8 sm:w-auto sm:min-w-[40px] sm:min-h-[40px] flex items-center justify-center gap-1.5 sm:px-3 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-xs font-mono text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:gold-glow-sm transition-all shadow-sm cursor-pointer"
-            title="Encrypted Conversation"
+            title={conversation.isGroup ? 'Group Info & Settings' : 'Encrypted Conversation'}
           >
             <ShieldCheck className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Encrypted</span>
@@ -1279,16 +1471,30 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   )}
                 </button>
 
+                {conversation.isGroup && isGroupAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsChatMenuOpen(false);
+                      openGroupInfoModal(true);
+                    }}
+                    className="w-full px-3.5 py-2.5 text-xs flex items-center gap-2.5 hover:bg-[var(--accent-surface)] hover:text-[var(--accent-primary)] text-left transition-colors cursor-pointer font-semibold"
+                  >
+                    <Edit2 className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
+                    <span>Edit Group Name &amp; DP</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
                     setIsChatMenuOpen(false);
-                    setIsContactInfoOpen(true);
+                    openGroupInfoModal(false);
                   }}
                   className="w-full px-3.5 py-2.5 text-xs flex items-center gap-2.5 hover:bg-[var(--accent-surface)] hover:text-[var(--accent-primary)] text-left transition-colors cursor-pointer"
                 >
                   <Info className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
-                  <span>Contact Info</span>
+                  <span>{conversation.isGroup ? 'Group Info & Members' : 'Contact Info'}</span>
                 </button>
 
                 {!isVaultOrGroup && (
@@ -1404,6 +1610,15 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         {messages
           .filter(msg => !msg.deletedFor?.includes(currentUserId))
           .map(msg => {
+            if (msg.senderId === 'system') {
+              return (
+                <div key={msg.id} className="flex justify-center my-1.5">
+                  <div className="max-w-[85%] px-3 py-1 rounded-full bg-black/35 backdrop-blur-sm border border-[var(--accent-border)]/70 text-[10.5px] text-[var(--text-muted)] text-center font-medium">
+                    {msg.text}
+                  </div>
+                </div>
+              );
+            }
             const isOwn = msg.senderId === currentUserId;
             const isMsgDeleted = Boolean(msg.isDeleted || msg.deletedForEveryone);
             const trimmedText = (msg.text || '').trim();
@@ -1530,12 +1745,50 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                             }`
                       }`}
                     >
-                      {/* Incoming message: compact Sender username tag */}
-                      {!isOwn && !isMsgDeleted && !isFloatingSticker && (
-                        <div className="mb-0.5 flex items-center gap-1 text-[9.5px] leading-none font-mono text-[var(--accent-primary)] font-bold">
-                          <span>@{chatUsername}</span>
-                        </div>
-                      )}
+                      {/* Incoming message: compact Sender header (Display Name + @username in groups) */}
+                      {!isOwn && !isMsgDeleted && !isFloatingSticker && (() => {
+                        const groupSenderProfile = conversation.isGroup
+                          ? directoryProfiles.find(p => p.uid === msg.senderId)
+                          : undefined;
+                        const groupSenderDetail = conversation.isGroup
+                          ? conversation.participantDetails?.[msg.senderId]
+                          : undefined;
+                        const senderDisplayName = conversation.isGroup
+                          ? groupSenderProfile?.displayName ||
+                            groupSenderDetail?.displayName ||
+                            msg.senderName ||
+                            'Member'
+                          : '';
+                        const senderTag = conversation.isGroup
+                          ? groupSenderProfile?.username ||
+                            groupSenderDetail?.username ||
+                            msg.senderName ||
+                            'member'
+                          : chatUsername;
+                        const isSenderPermanentOwner =
+                          conversation.isGroup &&
+                          isPermanentOwnerAccount({
+                            uid: msg.senderId,
+                            email: (groupSenderProfile as any)?.email,
+                            isPermanentOwner:
+                              groupSenderProfile?.isPermanentOwner || groupSenderDetail?.isPermanentOwner
+                          });
+                        return (
+                          <div className="mb-0.5 flex items-center gap-1 text-[9.5px] leading-none font-mono text-[var(--accent-primary)] font-bold flex-wrap">
+                            {conversation.isGroup ? (
+                              <>
+                                <span className="font-sans text-[10.5px] font-bold text-[var(--accent-primary)] truncate max-w-[140px]">
+                                  {senderDisplayName}
+                                </span>
+                                <span className="opacity-75">@{senderTag}</span>
+                                {isSenderPermanentOwner && <OwnerBadge compact />}
+                              </>
+                            ) : (
+                              <span>@{senderTag}</span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       {/* Deleted message indicator */}
                       {isMsgDeleted ? (
@@ -2083,109 +2336,467 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         </form>
       )}
 
-      {/* Contact Info Modal: DP, Username, Bio, Privacy */}
+      {/* Contact Info / Group Info & Editor Modal */}
       {isContactInfoOpen && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-md overflow-y-auto"
-          onClick={() => setIsContactInfoOpen(false)}
+          onClick={() => {
+            setIsContactInfoOpen(false);
+            setIsGroupEditing(false);
+          }}
         >
           <div
-            className="w-full sm:max-w-sm p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] rounded-t-3xl sm:rounded-3xl bg-[var(--bg-sidebar)] border-t sm:border border-[var(--accent-border)] gold-glow shadow-2xl flex flex-col items-center text-center space-y-4 max-h-[92dvh] overflow-y-auto"
+            className="w-full sm:max-w-md p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] rounded-t-3xl sm:rounded-3xl bg-[var(--bg-sidebar)] border-t sm:border border-[var(--accent-border)] gold-glow shadow-2xl flex flex-col items-center text-center space-y-4 max-h-[92dvh] overflow-y-auto"
             onClick={e => e.stopPropagation()}
           >
             <div className="sm:hidden w-10 h-1 rounded-full bg-neutral-400/40 mx-auto -mt-1" />
 
             <div className="w-full flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-white/5">
-              <span className="text-xs font-semibold text-[var(--text-muted)]">Contact Info</span>
+              <span className="text-xs font-semibold text-[var(--text-muted)]">
+                {conversation.isGroup
+                  ? isGroupEditing
+                    ? 'Edit Group Name, DP & Members'
+                    : 'Group Info & Members'
+                  : 'Contact Info'}
+              </span>
               <button
                 type="button"
-                onClick={() => setIsContactInfoOpen(false)}
-                aria-label="Close contact info"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-main)] hover:bg-neutral-200/50 dark:hover:bg-white/5"
+                onClick={() => {
+                  setIsContactInfoOpen(false);
+                  setIsGroupEditing(false);
+                }}
+                aria-label="Close info"
+                className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-main)] hover:bg-neutral-200/50 dark:hover:bg-white/5 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Large Clickable DP */}
-            <button
-              type="button"
-              onClick={() =>
-                setDpPreviewTarget({
-                  displayName: chatTitle,
-                  username: chatUsername,
-                  photoURL: chatAvatar || null,
-                  bio: visibleBio,
-                  isOnline: isContactOnline,
-                  lastSeen: contactLastSeen,
-                  showOnlineStatus: allowOnline,
-                  photoHiddenByPrivacy: !allowPhoto,
-                  bioHiddenByPrivacy: !allowBio,
-                  isPermanentOwner: isTargetPermanentOwner
-                })
-              }
-              className="w-24 h-24 rounded-full bg-neutral-200 dark:bg-neutral-900 border-2 border-[var(--accent-border)] hover:border-[var(--accent-primary)] gold-glow flex items-center justify-center text-[var(--accent-primary)] font-bold text-3xl overflow-hidden shadow-lg hover:scale-105 transition-transform cursor-pointer"
-              title="Tap to view full-size DP"
-            >
-              {chatAvatar ? (
-                <img src={chatAvatar} alt={chatTitle} className="w-full h-full object-cover" />
-              ) : (
-                chatTitle.slice(0, 1).toUpperCase()
-              )}
-            </button>
+            {conversation.isGroup && isGroupEditing && isGroupAdmin ? (
+              <form onSubmit={handleSaveGroupChanges} className="w-full space-y-3.5 text-left">
+                <input
+                  type="file"
+                  ref={groupPhotoInputRef}
+                  onChange={handleGroupDpPick}
+                  accept="image/*"
+                  className="hidden"
+                />
 
-            {/* Display Name & Username & Presence */}
-            <div className="space-y-1">
-              <div className="flex items-center justify-center gap-1.5 flex-wrap">
-                <h2 className="text-base font-bold text-[var(--text-main)]">{chatTitle}</h2>
-                {isSelfChat && (
-                  <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold text-[var(--accent-primary)] uppercase">
-                    You
+                {/* Editable Group DP */}
+                <div className="flex items-center gap-3 p-2.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)]">
+                  <button
+                    type="button"
+                    onClick={() => groupPhotoInputRef.current?.click()}
+                    className="w-14 h-14 rounded-2xl bg-[var(--accent-surface)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] flex items-center justify-center text-[var(--accent-primary)] overflow-hidden shrink-0 cursor-pointer"
+                    title="Set or crop Group DP"
+                  >
+                    {groupEditPhoto ? (
+                      <img src={groupEditPhoto} alt="Group DP" className="w-full h-full object-cover" />
+                    ) : (
+                      <Camera className="w-5 h-5" />
+                    )}
+                  </button>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-semibold text-[var(--text-main)]">Group DP / Photo</p>
+                    <p className="text-[10px] text-[var(--text-muted)] truncate">
+                      Upload &amp; crop any photo for this group
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => groupPhotoInputRef.current?.click()}
+                      className="px-2.5 py-1.5 rounded-lg bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[10.5px] font-bold text-[var(--accent-primary)] cursor-pointer"
+                    >
+                      {groupEditPhoto ? 'Change DP' : 'Set DP'}
+                    </button>
+                    {groupEditPhoto && (
+                      <button
+                        type="button"
+                        onClick={() => setGroupEditPhoto('')}
+                        className="p-1.5 rounded-lg text-rose-400 hover:bg-rose-500/10 text-[10px] font-semibold cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[var(--text-main)] mb-1">
+                    Group Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={groupEditName}
+                    onChange={e => setGroupEditName(e.target.value)}
+                    placeholder="Enter group name..."
+                    className="w-full px-3.5 py-2 text-sm sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[var(--text-main)] mb-1">
+                    Group Description / Bio
+                  </label>
+                  <input
+                    type="text"
+                    value={groupEditDesc}
+                    onChange={e => setGroupEditDesc(e.target.value)}
+                    placeholder="Group topic or description..."
+                    className="w-full px-3.5 py-2 text-sm sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
+                  />
+                </div>
+
+                {/* Add / Remove Members */}
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1">
+                      <UserPlus className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                      <span>
+                        Members ({groupEditMemberIds.length === 0 ? 'Only You · Personal' : `${groupEditMemberIds.length + 1} total`})
+                      </span>
+                    </label>
+                    {groupEditMemberIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setGroupEditMemberIds([])}
+                        className="text-[10.5px] font-semibold text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      >
+                        Make Solo (Only Me)
+                      </button>
+                    )}
+                  </div>
+
+                  {(() => {
+                    const pool = getAvailableGroupMembersPool();
+                    const q = groupFriendSearch.trim().toLowerCase();
+                    const filteredPool = q
+                      ? pool.filter(
+                          f =>
+                            (f.displayName || '').toLowerCase().includes(q) ||
+                            (f.username || '').toLowerCase().includes(q)
+                        )
+                      : pool;
+
+                    if (pool.length === 0) {
+                      return (
+                        <p className="text-[11px] text-[var(--text-muted)] italic p-2.5 bg-[var(--bg-card)] border border-[var(--accent-border)] rounded-xl">
+                          No friends available to add yet. Add friends in Contacts to invite them.
+                        </p>
+                      );
+                    }
+
+                    return (
+                      <div className="space-y-2">
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={groupFriendSearch}
+                            onChange={e => setGroupFriendSearch(e.target.value)}
+                            placeholder="Search friends to add or remove..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
+                          />
+                        </div>
+                        <div className="max-h-40 overflow-y-auto space-y-1.5 pr-0.5">
+                          {filteredPool.map(f => {
+                            const isPicked = groupEditMemberIds.includes(f.uid);
+                            const isOwnerFriend = isPermanentOwnerAccount(f);
+                            return (
+                              <button
+                                key={f.uid}
+                                type="button"
+                                onClick={() =>
+                                  setGroupEditMemberIds(prev =>
+                                    prev.includes(f.uid)
+                                      ? prev.filter(id => id !== f.uid)
+                                      : [...prev, f.uid]
+                                  )
+                                }
+                                className={`w-full p-2 rounded-xl border flex items-center justify-between text-left cursor-pointer transition-colors ${
+                                  isPicked
+                                    ? 'bg-[var(--accent-surface)] border-[var(--accent-primary)]'
+                                    : 'bg-[var(--bg-card)] border-[var(--accent-border)] hover:border-[var(--accent-primary)]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <div className="w-7 h-7 rounded-full bg-[var(--accent-surface)] flex items-center justify-center text-[11px] text-[var(--accent-primary)] font-bold shrink-0 overflow-hidden">
+                                    {f.photoURL ? (
+                                      <img src={f.photoURL} alt={f.displayName} className="w-full h-full object-cover" />
+                                    ) : (
+                                      (f.displayName || 'M').slice(0, 1).toUpperCase()
+                                    )}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1 min-w-0">
+                                      <p className="text-xs font-medium text-[var(--text-main)] truncate">
+                                        {f.displayName}
+                                      </p>
+                                      {isOwnerFriend && <OwnerBadge compact />}
+                                    </div>
+                                    <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">
+                                      @{f.username}
+                                    </p>
+                                  </div>
+                                </div>
+                                <div
+                                  className={`w-5 h-5 rounded flex items-center justify-center shrink-0 ${
+                                    isPicked ? 'bg-[var(--accent-primary)] text-black' : 'border border-[var(--accent-border)]'
+                                  }`}
+                                >
+                                  {isPicked && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={!groupEditName.trim()}
+                    className="flex-1 min-h-[42px] py-2 rounded-xl gold-button-accent text-xs font-bold text-black uppercase tracking-wider disabled:opacity-50 cursor-pointer"
+                  >
+                    Save Group Changes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsGroupEditing(false)}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-xs font-semibold text-[var(--text-main)] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
+                <input
+                  type="file"
+                  ref={groupPhotoInputRef}
+                  onChange={handleGroupDpPick}
+                  accept="image/*"
+                  className="hidden"
+                />
+
+                {/* Large Clickable DP with optional quick Edit badge for Group Admins */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDpPreviewTarget({
+                        displayName: chatTitle,
+                        username: chatUsername,
+                        photoURL: chatAvatar || null,
+                        bio: visibleBio,
+                        isOnline: isContactOnline,
+                        lastSeen: contactLastSeen,
+                        showOnlineStatus: allowOnline,
+                        photoHiddenByPrivacy: !allowPhoto,
+                        bioHiddenByPrivacy: !allowBio,
+                        isPermanentOwner: isTargetPermanentOwner
+                      })
+                    }
+                    className="w-24 h-24 rounded-full bg-neutral-200 dark:bg-neutral-900 border-2 border-[var(--accent-border)] hover:border-[var(--accent-primary)] gold-glow flex items-center justify-center text-[var(--accent-primary)] font-bold text-3xl overflow-hidden shadow-lg hover:scale-105 transition-transform cursor-pointer"
+                    title="Tap to view full-size photo"
+                  >
+                    {chatAvatar ? (
+                      <img src={chatAvatar} alt={chatTitle} className="w-full h-full object-cover" />
+                    ) : (
+                      chatTitle.slice(0, 1).toUpperCase()
+                    )}
+                  </button>
+
+                  {conversation.isGroup && isGroupAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => openGroupInfoModal(true)}
+                      aria-label="Edit group DP and info"
+                      title="Change Group DP or Name"
+                      className="absolute bottom-0 right-0 w-8 h-8 rounded-full gold-button-accent text-black border-2 border-[var(--bg-sidebar)] flex items-center justify-center shadow-md cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Display Name & Username & Presence */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                    <h2 className="text-base font-bold text-[var(--text-main)]">{chatTitle}</h2>
+                    {isSelfChat && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold text-[var(--accent-primary)] uppercase">
+                        You
+                      </span>
+                    )}
+                    {isPersonalGroup && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold text-[var(--accent-primary)] uppercase">
+                        Personal Group
+                      </span>
+                    )}
+                    {isTargetPermanentOwner && <OwnerBadge showPermanent />}
+                  </div>
+                  <p className="text-xs font-mono text-[var(--accent-primary)] font-semibold">
+                    {conversation.isGroup ? chatUsername : `@${chatUsername}`}
+                  </p>
+                  {!conversation.isGroup && allowOnline && (
+                    <p className="text-[11px] font-mono flex items-center justify-center gap-1.5 text-[var(--text-muted)]">
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${isContactOnline ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
+                      <span className={isContactOnline ? 'text-emerald-500 dark:text-emerald-400 font-semibold' : ''}>
+                        {isContactOnline ? 'Online' : offlineFullLabel}
+                      </span>
+                    </p>
+                  )}
+                </div>
+
+                {/* Bio / About status */}
+                <div className="w-full p-3 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-left space-y-1">
+                  <span className="text-[10px] uppercase font-bold text-[var(--text-muted)] tracking-wider">
+                    {conversation.isGroup ? 'Group Description' : 'About / Bio'}
                   </span>
+                  <p className={`text-xs font-medium leading-relaxed whitespace-pre-wrap break-words ${allowBio ? 'text-[var(--text-main)]' : 'text-[var(--text-muted)] italic'}`}>
+                    {chatBio}
+                  </p>
+                </div>
+
+                {/* Group Members List */}
+                {conversation.isGroup && (
+                  <div className="w-full p-3 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-left space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase font-bold text-[var(--text-muted)] tracking-wider">
+                        Members ({conversation.participants.length})
+                      </span>
+                      {isGroupAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => openGroupInfoModal(true)}
+                          className="text-[10.5px] font-bold text-[var(--accent-primary)] hover:underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <UserPlus className="w-3 h-3" />
+                          <span>Manage</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-36 overflow-y-auto space-y-1.5">
+                      {conversation.participants.map(pid => {
+                        const prof = directoryProfiles.find(p => p.uid === pid);
+                        const pDetail = conversation.participantDetails?.[pid];
+                        const mName =
+                          pid === currentUserId
+                            ? userProfile?.displayName || storedProfile.displayName || currentUserName || 'You'
+                            : prof?.displayName || pDetail?.displayName || 'Member';
+                        const mUser = prof?.username || pDetail?.username || 'member';
+                        const mPhoto = prof?.photoURL || pDetail?.photoURL;
+                        const isMemberOwner = isPermanentOwnerAccount({
+                          uid: pid,
+                          email: (prof as any)?.email,
+                          isPermanentOwner: prof?.isPermanentOwner || pDetail?.isPermanentOwner
+                        });
+                        const isGrpAdmin = conversation.ownerId === pid || conversation.adminIds?.includes(pid);
+                        return (
+                          <div key={pid} className="flex items-center justify-between gap-2 py-1">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div className="w-7 h-7 rounded-full bg-[var(--accent-surface)] flex items-center justify-center text-[11px] font-bold text-[var(--accent-primary)] overflow-hidden shrink-0">
+                                {mPhoto ? (
+                                  <img src={mPhoto} alt={mName} className="w-full h-full object-cover" />
+                                ) : (
+                                  mName.slice(0, 1).toUpperCase()
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="text-xs font-semibold text-[var(--text-main)] truncate">
+                                    {mName}{pid === currentUserId ? ' (You)' : ''}
+                                  </span>
+                                  {isMemberOwner && <OwnerBadge compact />}
+                                </div>
+                                <p className="text-[10px] font-mono text-[var(--accent-primary)] truncate">@{mUser}</p>
+                              </div>
+                            </div>
+                            {isGrpAdmin && (
+                              <span className="px-1.5 py-0.5 rounded bg-[var(--accent-surface)] text-[9px] font-bold text-[var(--accent-primary)] shrink-0">
+                                Admin
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
-                {isTargetPermanentOwner && <OwnerBadge showPermanent />}
-              </div>
-              <p className="text-xs font-mono text-[var(--accent-primary)] font-semibold">
-                @{chatUsername}
-              </p>
-              {allowOnline && (
-                <p className="text-[11px] font-mono flex items-center justify-center gap-1.5 text-[var(--text-muted)]">
-                  <span className={`w-2 h-2 rounded-full shrink-0 ${isContactOnline ? 'bg-emerald-500' : 'bg-neutral-500'}`} />
-                  <span className={isContactOnline ? 'text-emerald-500 dark:text-emerald-400 font-semibold' : ''}>
-                    {isContactOnline ? 'Online' : offlineFullLabel}
-                  </span>
-                </p>
-              )}
-            </div>
 
-            {/* Bio / About status */}
-            <div className="w-full p-3 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-left space-y-1">
-              <span className="text-[10px] uppercase font-bold text-[var(--text-muted)] tracking-wider">
-                About / Bio
-              </span>
-              <p className={`text-xs font-medium leading-relaxed whitespace-pre-wrap break-words ${allowBio ? 'text-[var(--text-main)]' : 'text-[var(--text-muted)] italic'}`}>
-                {chatBio}
-              </p>
-            </div>
+                {/* Security Handshake Details */}
+                <div className="w-full p-3 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-left flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 text-amber-500 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                    <p className="font-bold">End-to-End Encrypted</p>
+                    <p className="text-[10px] text-amber-600 dark:text-amber-400/80 mt-0.5">
+                      {conversation.isGroup
+                        ? `Messages and voice memos are protected by Sovereign AES-256 keys. Only members of ${chatTitle} have access.`
+                        : `Messages and voice memos are protected by Sovereign AES-256 keys. Only you and @${chatUsername} have access.`}
+                    </p>
+                  </div>
+                </div>
 
-            {/* Security Handshake Details */}
-            <div className="w-full p-3 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-left flex items-start gap-2.5">
-              <ShieldCheck className="w-4 h-4 text-amber-500 dark:text-amber-400 shrink-0 mt-0.5" />
-              <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                <p className="font-bold">End-to-End Encrypted</p>
-                <p className="text-[10px] text-amber-600 dark:text-amber-400/80 mt-0.5">
-                  Messages and voice memos are protected by Sovereign AES-256 keys. Only you and @{chatUsername} have access.
-                </p>
-              </div>
-            </div>
+                {/* Group Action Buttons (Edit Group / Leave / Delete) */}
+                {conversation.isGroup && (
+                  <div className="w-full flex items-center gap-2">
+                    {isGroupAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => openGroupInfoModal(true)}
+                        className="flex-1 min-h-[42px] py-2 px-3 rounded-xl gold-button-accent text-xs font-bold text-black flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                        <span>Edit Name, DP &amp; Members</span>
+                      </button>
+                    )}
 
-            <button
-              type="button"
-              onClick={() => setIsContactInfoOpen(false)}
-              className="w-full min-h-[44px] py-2.5 rounded-xl gold-button text-xs font-bold text-[var(--text-main)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] shadow-sm transition-all"
-            >
-              Close Profile
-            </button>
+                    {groupDeleteConfirm ? (
+                      <button
+                        type="button"
+                        onClick={handleConfirmDeleteOrLeaveGroup}
+                        className={`${isGroupAdmin ? 'px-3' : 'flex-1'} min-h-[42px] py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shrink-0`}
+                      >
+                        {isGroupAdmin ? <Trash2 className="w-3.5 h-3.5" /> : <LogOut className="w-3.5 h-3.5" />}
+                        <span>{isGroupAdmin ? 'Confirm Delete' : 'Confirm Leave'}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setGroupDeleteConfirm(true)}
+                        className={`${isGroupAdmin ? 'px-3' : 'flex-1'} min-h-[42px] py-2 rounded-xl bg-rose-950/30 border border-rose-500/40 text-rose-400 hover:bg-rose-950/50 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0`}
+                      >
+                        {isGroupAdmin ? (
+                          <>
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </>
+                        ) : (
+                          <>
+                            <LogOut className="w-3.5 h-3.5" />
+                            <span>Leave Group</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setIsContactInfoOpen(false)}
+                  className="w-full min-h-[42px] py-2 rounded-xl gold-button text-xs font-bold text-[var(--text-main)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] shadow-sm transition-all cursor-pointer"
+                >
+                  {conversation.isGroup ? 'Close Group Info' : 'Close Profile'}
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -3310,6 +3921,18 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           setReactionPickerMessageId(null);
         }}
         onClose={() => setReactionPickerMessageId(null)}
+      />
+      <AvatarCropModal
+        imageSrc={groupCropSrc}
+        title="Crop Group DP"
+        confirmLabel="Apply Group DP"
+        outputWidth={360}
+        outputHeight={360}
+        onConfirm={cropped => {
+          setGroupEditPhoto(cropped);
+          setGroupCropSrc(null);
+        }}
+        onCancel={() => setGroupCropSrc(null)}
       />
     </div>
   );

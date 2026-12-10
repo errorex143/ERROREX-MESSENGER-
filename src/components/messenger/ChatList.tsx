@@ -218,7 +218,12 @@ export const ChatList: React.FC<ChatListProps> = ({
     }
 
     if (conv.isGroup) {
-      return (conv.groupName || 'Group').toLowerCase().includes(searchTerm.toLowerCase());
+      const q = searchTerm.toLowerCase();
+      return (
+        (conv.groupName || 'Group').toLowerCase().includes(q) ||
+        (conv.groupDescription || '').toLowerCase().includes(q) ||
+        (conv.lastMessageText || '').toLowerCase().includes(q)
+      );
     }
 
     // Direct chat search
@@ -435,6 +440,8 @@ export const ChatList: React.FC<ChatListProps> = ({
                 email: (liveProfile as any)?.email || (isSelfChat ? myProfile.email : undefined),
                 isPermanentOwner: liveProfile?.isPermanentOwner || otherDetail?.isPermanentOwner
               });
+            const isPersonalGrp = chatStore.isPersonalGroup(conv, currentUserId);
+            const isSoloGroup = Boolean(conv.isGroup && conv.participants.length <= 1);
             const allowPhoto =
               conv.isGroup ||
               isSelfChat ||
@@ -444,9 +451,9 @@ export const ChatList: React.FC<ChatListProps> = ({
               isSelfChat ||
               canViewBio(currentUserId, otherId, username, liveProfile, otherDetail, savedContacts, friendships);
             const allowOnline =
-              conv.isGroup ||
-              isSelfChat ||
-              canViewLastSeen(currentUserId, otherId, username, liveProfile, otherDetail, savedContacts, friendships);
+              conv.isGroup || isSelfChat
+                ? !isSoloGroup && !conv.isGroup
+                : canViewLastSeen(currentUserId, otherId, username, liveProfile, otherDetail, savedContacts, friendships);
             const targetPrivacy = resolveTargetPrivacy(liveProfile, otherDetail);
             const allowReadReceipts =
               conv.isGroup || isSelfChat
@@ -469,7 +476,11 @@ export const ChatList: React.FC<ChatListProps> = ({
                 ? null
                 : liveProfile?.lastSeen || matchedContact?.lastSeen || null;
             const visibleAvatar = allowPhoto ? avatar : null;
-            const visibleBio = allowBio ? getChatBio(conv) : null;
+            const visibleBio = conv.isGroup
+              ? conv.groupDescription || (isPersonalGrp ? 'Private Personal Group' : 'Encrypted Group Circle')
+              : allowBio
+              ? getChatBio(conv)
+              : null;
 
             const msgs = chatStore.getMessages(conv.id);
             const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
@@ -567,9 +578,18 @@ export const ChatList: React.FC<ChatListProps> = ({
                           You
                         </span>
                       )}
+                      {isPersonalGrp && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold text-[var(--accent-primary)] shrink-0">
+                          Personal
+                        </span>
+                      )}
                       {isTargetPermanentOwner && <OwnerBadge compact />}
-                      <span className="text-[9.5px] sm:text-[10px] font-mono text-[var(--accent-primary)] truncate opacity-80 shrink-0 max-w-[70px] sm:max-w-[110px]">
-                        @{username}
+                      <span className="text-[9.5px] sm:text-[10px] font-mono text-[var(--accent-primary)] truncate opacity-80 shrink-0 max-w-[82px] sm:max-w-[115px]">
+                        {conv.isGroup
+                          ? isSoloGroup
+                            ? 'Only You'
+                            : `${conv.participants.length} members`
+                          : `@${username}`}
                       </span>
                       {conv.isPinned && (
                         <span title="Pinned Chat">

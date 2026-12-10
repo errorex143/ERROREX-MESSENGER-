@@ -69,6 +69,10 @@ export function getSelfConversationId(uid: string): string {
   return getDeterministicDirectConversationId(uid || 'user', `${uid || 'user'}::self_you`);
 }
 
+export function getPersonalGroupId(uid: string): string {
+  return getDeterministicDirectConversationId(uid || 'user', `${uid || 'user'}::personal_group_v1`);
+}
+
 export function getDeterministicFriendshipId(uidA: string, uidB: string): string {
   return getDeterministicDirectConversationId(`friend::${uidA}`, `friend::${uidB}`);
 }
@@ -229,13 +233,24 @@ export function mapRowToUserProfile(row: any): UserProfile & { email?: string } 
 function mapRowToConversation(c: any): Conversation {
   const parsedParticipants = safeParseJson<any[]>(c.participants, []);
   const parsedDetails = safeParseJson<Record<string, any>>(c.participant_details, {});
+  const detailsObj = parsedDetails && typeof parsedDetails === 'object' ? { ...parsedDetails } : {};
+  const groupMeta = detailsObj.__groupMeta && typeof detailsObj.__groupMeta === 'object'
+    ? detailsObj.__groupMeta
+    : null;
+  if (groupMeta) {
+    delete detailsObj.__groupMeta;
+  }
   return {
     id: c.id,
     isGroup: Boolean(c.is_group),
+    isPersonalGroup: groupMeta ? Boolean(groupMeta.isPersonalGroup) : undefined,
     groupName: c.group_name || undefined,
+    groupDescription: groupMeta?.groupDescription || undefined,
     groupPhoto: c.group_photo || undefined,
+    ownerId: groupMeta?.ownerId || c.created_by || undefined,
+    adminIds: Array.isArray(groupMeta?.adminIds) ? groupMeta.adminIds.map(String) : undefined,
     participants: Array.isArray(parsedParticipants) ? parsedParticipants.map(String) : [],
-    participantDetails: parsedDetails && typeof parsedDetails === 'object' ? parsedDetails : {},
+    participantDetails: detailsObj,
     lastMessageText: c.last_message_text || undefined,
     lastMessageSenderId: c.last_message_sender_id || undefined,
     lastMessageAt: c.last_message_at || c.updated_at,
@@ -903,13 +918,23 @@ export async function upsertSupabaseConversation(conv: Conversation): Promise<bo
 
   const task = (async () => {
     try {
+      const nextParticipantDetails: Record<string, any> = { ...(conv.participantDetails || {}) };
+      if (conv.isGroup) {
+        nextParticipantDetails.__groupMeta = {
+          isPersonalGroup: Boolean(conv.isPersonalGroup),
+          groupDescription: conv.groupDescription || '',
+          ownerId: conv.ownerId || conv.adminIds?.[0] || conv.participants?.[0] || '',
+          adminIds: Array.isArray(conv.adminIds) ? conv.adminIds : []
+        };
+      }
+
       const payload: Record<string, any> = {
         id: conv.id,
         is_group: Boolean(conv.isGroup),
         group_name: conv.groupName || null,
         group_photo: conv.groupPhoto || null,
         participants: conv.participants || [],
-        participant_details: conv.participantDetails || {},
+        participant_details: nextParticipantDetails,
         last_message_text: conv.lastMessageText || null,
         last_message_sender_id: conv.lastMessageSenderId || null,
         last_message_at: conv.lastMessageAt || new Date().toISOString(),
@@ -965,8 +990,10 @@ export async function fetchSupabaseConversationById(convId: string): Promise<Con
   }
 }
 
-export async function fetchSupabaseConversations(uid: string): Promise<Conversation[]> {
-  if (!isSupabaseConfigured || !supabase || !uid) return [];
+export async function fetchSupabaseConversationsResult(
+  uid: string
+): Promise<{ ok: boolean; data: Conversation[] }> {
+  if (!isSupabaseConfigured || !supabase || !uid) return { ok: false, data: [] };
   try {
     // Pass valid JSONB literal string '["uid"]' instead of JS array (which PostgREST formats as text[] `{uid}`)
     const { data, error } = await supabase
@@ -976,7 +1003,7 @@ export async function fetchSupabaseConversations(uid: string): Promise<Conversat
       .order('updated_at', { ascending: false });
 
     if (!error && Array.isArray(data)) {
-      return data.map(mapRowToConversation);
+      return { ok: true, data: data.map(mapRowToConversation) };
     }
 
     // Graceful fallback if remote schema uses plain `json` or `text[]` where JSONB `@>` fails
@@ -986,15 +1013,23 @@ export async function fetchSupabaseConversations(uid: string): Promise<Conversat
       .order('updated_at', { ascending: false });
 
     if (fbError || !Array.isArray(fallbackRows)) {
-      return [];
+      return { ok: false, data: [] };
     }
 
-    return fallbackRows
-      .map(mapRowToConversation)
-      .filter(c => Array.isArray(c.participants) && c.participants.includes(uid));
+    return {
+      ok: true,
+      data: fallbackRows
+        .map(mapRowToConversation)
+        .filter(c => Array.isArray(c.participants) && c.participants.includes(uid))
+    };
   } catch {
-    return [];
+    return { ok: false, data: [] };
   }
+}
+
+export async function fetchSupabaseConversations(uid: string): Promise<Conversation[]> {
+  const res = await fetchSupabaseConversationsResult(uid);
+  return res.data;
 }
 
 export async function deleteSupabaseConversation(convId: string): Promise<void> {

@@ -42,7 +42,16 @@ import {
   dispatchSystemNotification,
   getNotificationPrefs
 } from '../../lib/notifications';
-import { MessageSquare, X, UserPlus, AtSign, Users, Lock, Clock, Check, Bell } from 'lucide-react';
+import {
+  MessageSquare,
+  X,
+  UserPlus,
+  AtSign,
+  Lock,
+  Clock,
+  Check,
+  Bell
+} from 'lucide-react';
 
 export const MessengerDashboard: React.FC = () => {
   const { user, userProfile, lockMessenger } = useAuth();
@@ -55,16 +64,16 @@ export const MessengerDashboard: React.FC = () => {
     chatStore.getConversations(currentUserId)
   );
 
-  // User requirement: "phly all chat details show ho k kis kis ki chat hy"
   // Default to null so user first sees the complete WhatsApp Chat List with all details
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
 
   // Friends & Requests state
   const [friends, setFriends] = useState<UserProfile[]>([]);
   const [pendingRequestsCount, setPendingRequestsCount] = useState(0);
   const [friendGateNotice, setFriendGateNotice] = useState<string | null>(null);
 
-  // New Chat modal state
+  // New Direct Chat modal state
   const [isNewChatModalOpen, setIsNewChatModalOpen] = useState(false);
   const [newChatNameInput, setNewChatNameInput] = useState('');
   const [newChatUsernameInput, setNewChatUsernameInput] = useState('');
@@ -95,6 +104,8 @@ export const MessengerDashboard: React.FC = () => {
   activeTabRef.current = activeTab;
   const activeConversationIdRef = useRef(activeConversationId);
   activeConversationIdRef.current = activeConversationId;
+  const activeGroupIdRef = useRef(activeGroupId);
+  activeGroupIdRef.current = activeGroupId;
   const seenPendingReqIdsRef = useRef<Set<string> | null>(null);
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
@@ -147,13 +158,19 @@ export const MessengerDashboard: React.FC = () => {
     };
   }, [currentUserId]);
 
-  // Open specific conversation if user tapped a system notification
+  // Open specific conversation or group if user tapped a system notification
   useEffect(() => {
     const openFromNotification = (convId: string) => {
       if (!convId) return;
       chatStore.markAsRead(convId, currentUserId);
-      setActiveConversationId(convId);
-      setActiveTab('chats');
+      const targetConv = chatStore.getConversations(currentUserId).find(c => c.id === convId);
+      if (targetConv?.isGroup) {
+        setActiveGroupId(convId);
+        setActiveTab('status');
+      } else {
+        setActiveConversationId(convId);
+        setActiveTab('chats');
+      }
     };
 
     try {
@@ -191,15 +208,17 @@ export const MessengerDashboard: React.FC = () => {
     return () => unsub();
   }, [currentUserId]);
 
-  // Ensure personal (You) self-chat exists for the active account
+  // Ensure personal (You) self-chat & default Personal Group exist for the active account
   useEffect(() => {
     const activeProfile = userProfile || chatStore.getUserProfile();
     if (currentUserId && activeProfile) {
-      chatStore.ensureSelfConversation({
+      const normalized = {
         ...activeProfile,
         uid: currentUserId,
         displayName: currentUserName || activeProfile.displayName || 'User'
-      });
+      };
+      chatStore.ensureSelfConversation(normalized);
+      chatStore.ensurePersonalGroup(normalized);
     }
   }, [
     currentUserId,
@@ -211,11 +230,22 @@ export const MessengerDashboard: React.FC = () => {
     userProfile?.isPermanentOwner
   ]);
 
-  // Reset active conversation & seen requests when user changes
+  // Reset active conversation, active group & seen requests when user changes
   useEffect(() => {
     setActiveConversationId(null);
+    setActiveGroupId(null);
     seenPendingReqIdsRef.current = null;
   }, [currentUserId]);
+
+  // Clear activeConversationId / activeGroupId if deleted, left, or removed remotely
+  useEffect(() => {
+    if (activeConversationId && !conversations.some(c => !c.isGroup && c.id === activeConversationId)) {
+      setActiveConversationId(null);
+    }
+    if (activeGroupId && !conversations.some(c => c.isGroup && c.id === activeGroupId)) {
+      setActiveGroupId(null);
+    }
+  }, [activeConversationId, activeGroupId, conversations]);
 
   // 2. Listen for pending incoming friend requests & fire complete alerts on new arrivals
   useEffect(() => {
@@ -617,14 +647,21 @@ export const MessengerDashboard: React.FC = () => {
     }
   };
 
-  const activeConversation = conversations.find(c => c.id === activeConversationId);
+  const handleOpenNewChatModal = () => {
+    setNewChatGateInfo(null);
+    setIsNewChatModalOpen(true);
+  };
+
+  const directConversations = conversations.filter(c => !c.isGroup);
+  const groupConversations = conversations.filter(c => c.isGroup);
+  const activeConversation = directConversations.find(c => c.id === activeConversationId);
   const contacts = chatStore.getContacts();
-  const isMobileFullScreenChat = activeTab === 'chats' && Boolean(activeConversationId);
-  const unreadTotal = conversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
-  const unmutedUnreadTotal = conversations.reduce(
-    (acc, c) => acc + (c.isMuted ? 0 : c.unreadCount || 0),
-    0
-  );
+  const isMobileFullScreenChat =
+    (activeTab === 'chats' && Boolean(activeConversationId)) ||
+    (activeTab === 'status' && Boolean(activeGroupId));
+  const unreadDirectTotal = directConversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
+  const unreadGroupsTotal = groupConversations.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
+  const unreadTotal = unreadDirectTotal + unreadGroupsTotal;
   const unreadConversations = conversations.filter(c => (c.unreadCount || 0) > 0);
   const totalAlertsCount = unreadTotal + pendingRequestsCount;
 
@@ -658,10 +695,12 @@ export const MessengerDashboard: React.FC = () => {
       const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
       const isFocused = typeof document !== 'undefined' && document.hasFocus();
       const isActivelyReadingThisChat =
-        activeTabRef.current === 'chats' &&
-        activeConversationIdRef.current === message.conversationId &&
         !isHidden &&
-        isFocused;
+        isFocused &&
+        ((activeTabRef.current === 'chats' &&
+          activeConversationIdRef.current === message.conversationId) ||
+          (activeTabRef.current === 'status' &&
+            activeGroupIdRef.current === message.conversationId));
 
       if (isActivelyReadingThisChat) {
         return;
@@ -743,8 +782,13 @@ export const MessengerDashboard: React.FC = () => {
         type: 'message',
         onClickFallback: () => {
           chatStore.markAsRead(message.conversationId, currentUserId);
-          setActiveConversationId(message.conversationId);
-          setActiveTab('chats');
+          if (conversation.isGroup) {
+            setActiveGroupId(message.conversationId);
+            setActiveTab('status');
+          } else {
+            setActiveConversationId(message.conversationId);
+            setActiveTab('chats');
+          }
         }
       });
     });
@@ -808,9 +852,13 @@ export const MessengerDashboard: React.FC = () => {
         <Sidebar
           activeTab={activeTab}
           onSelectTab={tab => {
+            if (tab === 'status' && activeTab === 'status' && activeGroupId) {
+              setActiveGroupId(null);
+            }
             setActiveTab(tab);
           }}
-          unreadMessagesCount={unreadTotal}
+          unreadMessagesCount={unreadDirectTotal}
+          unreadGroupsCount={unreadGroupsTotal}
           pendingRequestsCount={pendingRequestsCount}
           onOpenSettingsModal={() => setIsSettingsModalOpen(true)}
         />
@@ -902,13 +950,13 @@ export const MessengerDashboard: React.FC = () => {
               }`}
             >
               <ChatList
-                conversations={conversations}
+                conversations={directConversations}
                 activeConversationId={activeConversationId}
                 onSelectConversation={id => {
                   chatStore.markAsRead(id, currentUserId);
                   setActiveConversationId(id);
                 }}
-                onOpenNewChat={() => setIsNewChatModalOpen(true)}
+                onOpenNewChat={handleOpenNewChatModal}
                 currentUserId={currentUserId}
               />
             </div>
@@ -934,11 +982,11 @@ export const MessengerDashboard: React.FC = () => {
                     ERROREX Encrypted Messenger
                   </h2>
                   <p className="text-xs text-[var(--text-muted)] max-w-sm leading-relaxed mb-6">
-                    Select a conversation from the left to view messages and voice notes, or start a new dialogue with any contact.
+                    Select a conversation from the left to view messages and voice notes, or start a new private dialogue.
                   </p>
                   <button
-                    onClick={() => setIsNewChatModalOpen(true)}
-                    className="py-2.5 px-5 rounded-xl gold-button-accent text-xs font-semibold uppercase tracking-wider hover:gold-glow-sm transition-all"
+                    onClick={handleOpenNewChatModal}
+                    className="py-2.5 px-5 rounded-xl gold-button-accent text-xs font-semibold uppercase tracking-wider hover:gold-glow-sm transition-all cursor-pointer"
                   >
                     Start New Dialogue
                   </button>
@@ -974,9 +1022,10 @@ export const MessengerDashboard: React.FC = () => {
           <StatusView
             currentUserId={currentUserId}
             currentUserProfile={userProfile}
-            onOpenGroupChat={id => {
-              setActiveConversationId(id);
-              setActiveTab('chats');
+            activeGroupId={activeGroupId}
+            onSelectGroupId={id => {
+              if (id) chatStore.markAsRead(id, currentUserId);
+              setActiveGroupId(id);
             }}
             friends={friends}
           />
@@ -1059,8 +1108,13 @@ export const MessengerDashboard: React.FC = () => {
                       type="button"
                       onClick={() => {
                         chatStore.markAsRead(conv.id, currentUserId);
-                        setActiveConversationId(conv.id);
-                        setActiveTab('chats');
+                        if (conv.isGroup) {
+                          setActiveGroupId(conv.id);
+                          setActiveTab('status');
+                        } else {
+                          setActiveConversationId(conv.id);
+                          setActiveTab('chats');
+                        }
                       }}
                       className="w-full p-3.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-primary)]/40 hover:border-[var(--accent-primary)] cursor-pointer flex items-center justify-between gap-3 shadow-sm text-left"
                     >
@@ -1113,15 +1167,19 @@ export const MessengerDashboard: React.FC = () => {
         <MobileBottomNav
           activeTab={activeTab}
           onSelectTab={tab => {
+            if (tab === 'status' && activeTab === 'status' && activeGroupId) {
+              setActiveGroupId(null);
+            }
             setActiveTab(tab);
           }}
-          unreadMessagesCount={unreadTotal}
+          unreadMessagesCount={unreadDirectTotal}
+          unreadGroupsCount={unreadGroupsTotal}
           pendingRequestsCount={pendingRequestsCount}
           onOpenSettingsModal={() => setIsSettingsModalOpen(true)}
         />
       )}
 
-      {/* New Chat Modal (Native mobile bottom sheet -> centered dialog on sm+) */}
+      {/* New Private Chat Modal (Native mobile bottom sheet -> centered dialog on sm+) */}
       {isNewChatModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-md"
@@ -1417,8 +1475,13 @@ export const MessengerDashboard: React.FC = () => {
             setActiveTab('requests');
           } else if (alert.conversationId) {
             chatStore.markAsRead(alert.conversationId, currentUserId);
-            setActiveConversationId(alert.conversationId);
-            setActiveTab('chats');
+            if (alert.isGroup) {
+              setActiveGroupId(alert.conversationId);
+              setActiveTab('status');
+            } else {
+              setActiveConversationId(alert.conversationId);
+              setActiveTab('chats');
+            }
           }
         }}
       />

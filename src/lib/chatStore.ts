@@ -4,12 +4,15 @@ import { triggerPushNotificationForUsers, syncServiceWorkerState } from './notif
 import { isPermanentOwnerAccount } from './privacyUtils';
 import {
   generateUUID,
+  isValidUUID,
   getDeterministicDirectConversationId,
   getSelfConversationId,
+  getPersonalGroupId,
   isLegacyTestAccount,
   isUserCurrentlyOnline,
   upsertSupabaseConversation,
   fetchSupabaseConversations,
+  fetchSupabaseConversationsResult,
   fetchSupabaseConversationById,
   deleteSupabaseConversation,
   upsertSupabaseMessage,
@@ -531,10 +534,29 @@ export const chatStore = {
     }
   },
 
-  mergeRemoteConversations(remoteConvs: Conversation[], currentUid: string) {
+  mergeRemoteConversations(remoteConvs: Conversation[], currentUid: string, reconcileRemoved = false) {
     const localConvs = this.getAllConversations();
     const convMap = new Map<string, Conversation>();
-    localConvs.forEach(c => convMap.set(c.id, c));
+    const remoteIdSet = new Set(remoteConvs.map(rc => rc.id));
+    const nowMs = Date.now();
+
+    localConvs.forEach(c => {
+      if (reconcileRemoved && c.participants?.includes(currentUid)) {
+        const isRemoteSyncedType = isValidUUID(c.id) && c.id !== 'conv_vault';
+        const lastTouchMs = Math.max(
+          c.updatedAt ? new Date(c.updatedAt).getTime() : 0,
+          c.createdAt ? new Date(c.createdAt).getTime() : 0
+        );
+        const isFreshOptimistic = !Number.isNaN(lastTouchMs) && nowMs - lastTouchMs < 25000;
+
+        // If Supabase fetch succeeded and this cloud-synced group is no longer in user's remote conversations
+        // (e.g. deleted remotely or user was removed from group), prune stale local cache unless freshly created.
+        if (c.isGroup && isRemoteSyncedType && !remoteIdSet.has(c.id) && !isFreshOptimistic) {
+          return;
+        }
+      }
+      convMap.set(c.id, c);
+    });
 
     remoteConvs.forEach(rc => {
       const prev = convMap.get(rc.id);
@@ -577,18 +599,20 @@ export const chatStore = {
 
     activeHydratePromise = (async () => {
       try {
-        const remoteConvs = await fetchSupabaseConversations(uid);
-        if (remoteConvs.length > 0) {
-          this.mergeRemoteConversations(remoteConvs, uid);
+        const res = await fetchSupabaseConversationsResult(uid);
+        if (res.ok) {
+          this.mergeRemoteConversations(res.data, uid, true);
 
-          await Promise.all(
-            remoteConvs.map(async rc => {
-              const remoteMsgs = await fetchSupabaseMessages(rc.id);
-              if (remoteMsgs.length > 0) {
-                this.mergeRemoteMessages(rc.id, remoteMsgs, uid, isInitialHydration);
-              }
-            })
-          );
+          if (res.data.length > 0) {
+            await Promise.all(
+              res.data.map(async rc => {
+                const remoteMsgs = await fetchSupabaseMessages(rc.id);
+                if (remoteMsgs.length > 0) {
+                  this.mergeRemoteMessages(rc.id, remoteMsgs, uid, isInitialHydration);
+                }
+              })
+            );
+          }
         }
       } catch (err) {
         console.warn('[ChatStore] Supabase hydrate notice:', err);
@@ -656,11 +680,11 @@ export const chatStore = {
             const prevSnapshotMap = new Map(
               this.getAllConversations().map(c => [c.id, c.lastMessageAt || ''])
             );
-            const remoteConvs = await fetchSupabaseConversations(uid);
-            if (remoteConvs.length > 0) {
-              this.mergeRemoteConversations(remoteConvs, uid);
+            const res = await fetchSupabaseConversationsResult(uid);
+            if (res.ok) {
+              this.mergeRemoteConversations(res.data, uid, true);
               // Pull messages for new conversations or any conversation with a newer lastMessageAt
-              for (const rc of remoteConvs) {
+              for (const rc of res.data) {
                 const localMsgs = this.getMessages(rc.id);
                 const prevLastAt = prevSnapshotMap.get(rc.id) || '';
                 const remoteLastAt = rc.lastMessageAt || '';
@@ -910,6 +934,338 @@ export const chatStore = {
     return selfConv;
   },
 
+  isPersonalGroup(conv?: Conversation | null, uid?: string): boolean {
+    if (!conv || !conv.isGroup) return false;
+    if (conv.isPersonalGroup) return true;
+    if (uid && conv.id === getPersonalGroupId(uid)) return true;
+    if (uid && conv.ownerId === uid) return true;
+    if (uid && Array.isArray(conv.participants) && conv.participants.length === 1 && conv.participants[0] === uid) {
+      return true;
+    }
+    return false;
+  },
+
+  ensurePersonalGroup(
+    profile?: Partial<UserProfile> | null,
+    forceCreate: boolean = false
+  ): Conversation | null {
+    const stored = this.getUserProfile();
+    const uid = profile?.uid || stored.uid;
+    if (!uid) return null;
+
+    const deletedFlagKey = `errorex_personal_group_deleted_${uid}`;
+    if (!forceCreate) {
+      try {
+        if (typeof localStorage !== 'undefined' && localStorage.getItem(deletedFlagKey) === '1') {
+          return null;
+        }
+      } catch {
+        // quiet
+      }
+    } else {
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.removeItem(deletedFlagKey);
+      } catch {
+        // quiet
+      }
+    }
+
+    const personalGroupId = getPersonalGroupId(uid);
+    const allConvs = this.getAllConversations();
+    const existing = allConvs.find(
+      c => c.id === personalGroupId || (c.isGroup && this.isPersonalGroup(c, uid) && c.participants.includes(uid))
+    );
+    if (existing) {
+      return existing;
+    }
+
+    const displayName = (profile?.displayName || stored.displayName || stored.username || 'Member').trim() || 'Member';
+    const username = (profile?.username || stored.username || 'member').trim() || 'member';
+    const photoURL = profile?.photoURL !== undefined ? profile.photoURL : stored.photoURL || '';
+    const privacy = profile?.privacySettings || stored.privacySettings || this.getPrivacySettings();
+    const isOwner = isPermanentOwnerAccount({
+      uid,
+      email: profile?.email || stored.email,
+      isPermanentOwner: profile?.isPermanentOwner ?? stored.isPermanentOwner
+    });
+    const nowIso = new Date().toISOString();
+
+    const personalGroup: Conversation = {
+      id: personalGroupId,
+      participants: [uid],
+      participantDetails: {
+        [uid]: {
+          displayName,
+          username,
+          photoURL: photoURL || '',
+          bio: profile?.bio || stored.bio || 'Group Creator',
+          privacy,
+          isPermanentOwner: isOwner
+        }
+      },
+      isGroup: true,
+      isPersonalGroup: true,
+      groupName: 'My Personal Group',
+      groupDescription: 'Private personal group · Save notes, media or invite trusted friends anytime.',
+      groupPhoto: photoURL || '',
+      ownerId: uid,
+      adminIds: [uid],
+      lastMessageText: 'Personal group ready · Only you',
+      lastMessageSenderId: uid,
+      lastMessageAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      unreadCount: 0
+    };
+
+    allConvs.unshift(personalGroup);
+    this.saveConversations(allConvs);
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      upsertSupabaseConversation(personalGroup).catch(() => {});
+    }
+    return personalGroup;
+  },
+
+  createGroupConversation(params: {
+    groupName: string;
+    groupDescription?: string;
+    groupPhoto?: string;
+    isPersonalGroup?: boolean;
+    creatorId: string;
+    creatorProfile?: Partial<UserProfile> | null;
+    members?: UserProfile[];
+  }): Conversation {
+    const {
+      groupName,
+      groupDescription = '',
+      groupPhoto = '',
+      isPersonalGroup = false,
+      creatorId,
+      creatorProfile,
+      members = []
+    } = params;
+
+    const stored = this.getUserProfile();
+    const privacy = creatorProfile?.privacySettings || stored.privacySettings || this.getPrivacySettings();
+    const isOwner = isPermanentOwnerAccount({
+      uid: creatorId,
+      email: creatorProfile?.email || stored.email,
+      isPermanentOwner: creatorProfile?.isPermanentOwner ?? stored.isPermanentOwner
+    });
+
+    const participantIds = Array.from(
+      new Set([creatorId, ...members.map(m => m.uid).filter(Boolean)])
+    );
+
+    const participantDetails: Conversation['participantDetails'] = {
+      [creatorId]: {
+        displayName: creatorProfile?.displayName || stored.displayName || 'Admin',
+        username: creatorProfile?.username || stored.username || 'admin',
+        photoURL: creatorProfile?.photoURL || stored.photoURL || '',
+        bio: creatorProfile?.bio || stored.bio || 'Available on ERROREX',
+        privacy,
+        isPermanentOwner: isOwner
+      }
+    };
+
+    members.forEach(m => {
+      if (!m.uid) return;
+      participantDetails[m.uid] = {
+        displayName: m.displayName || m.username || 'Member',
+        username: m.username || 'member',
+        photoURL: m.photoURL || '',
+        bio: m.bio || 'Available on ERROREX',
+        privacy: m.privacySettings,
+        isPermanentOwner: isPermanentOwnerAccount(m)
+      };
+    });
+
+    const nowIso = new Date().toISOString();
+    const soloMode = participantIds.length <= 1;
+    const creatorLabel = creatorProfile?.displayName || stored.displayName || 'Admin';
+    const summaryText = soloMode
+      ? `Personal group "${groupName.trim()}" created · Only you`
+      : `Group "${groupName.trim()}" created by ${creatorLabel} (${participantIds.length} members)`;
+    const newGroup: Conversation = {
+      id: generateUUID(),
+      participants: participantIds,
+      participantDetails,
+      isGroup: true,
+      isPersonalGroup: isPersonalGroup || soloMode,
+      groupName: groupName.trim(),
+      groupDescription: groupDescription.trim(),
+      groupPhoto: groupPhoto || '',
+      ownerId: creatorId,
+      adminIds: [creatorId],
+      lastMessageText: summaryText,
+      lastMessageSenderId: 'system',
+      lastMessageAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      unreadCount: 0
+    };
+
+    const welcomeMsg: ChatMessage = {
+      id: generateUUID(),
+      conversationId: newGroup.id,
+      senderId: 'system',
+      senderName: creatorLabel,
+      text: summaryText,
+      mediaType: 'none',
+      deliveryStatus: 'read',
+      readBy: participantIds,
+      createdAt: nowIso
+    };
+
+    const allConvs = this.getAllConversations();
+    allConvs.unshift(newGroup);
+    this.saveMessages(newGroup.id, [welcomeMsg]);
+    this.saveConversations(allConvs);
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      upsertSupabaseConversation(newGroup).then(saved => {
+        if (saved) {
+          upsertSupabaseMessage(welcomeMsg, newGroup).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+    return newGroup;
+  },
+
+  updateGroupConversation(
+    conversationId: string,
+    updates: {
+      groupName?: string;
+      groupDescription?: string;
+      groupPhoto?: string;
+      isPersonalGroup?: boolean;
+      participants?: string[];
+      participantDetails?: Conversation['participantDetails'];
+      adminIds?: string[];
+      systemNote?: string;
+      actorName?: string;
+    }
+  ): Conversation | null {
+    const allConvs = this.getAllConversations();
+    const idx = allConvs.findIndex(c => c.id === conversationId);
+    if (idx === -1) return null;
+
+    const current = allConvs[idx];
+    const nowIso = new Date().toISOString();
+    const noteText = updates.systemNote?.trim();
+    const updated: Conversation = {
+      ...current,
+      ...(updates.groupName !== undefined ? { groupName: updates.groupName.trim() } : {}),
+      ...(updates.groupDescription !== undefined ? { groupDescription: updates.groupDescription.trim() } : {}),
+      ...(updates.groupPhoto !== undefined ? { groupPhoto: updates.groupPhoto } : {}),
+      ...(updates.isPersonalGroup !== undefined ? { isPersonalGroup: updates.isPersonalGroup } : {}),
+      ...(updates.participants !== undefined ? { participants: updates.participants } : {}),
+      ...(updates.participantDetails !== undefined ? { participantDetails: updates.participantDetails } : {}),
+      ...(updates.adminIds !== undefined ? { adminIds: updates.adminIds } : {}),
+      ...(noteText
+        ? {
+            lastMessageText: noteText,
+            lastMessageSenderId: 'system',
+            lastMessageAt: nowIso
+          }
+        : {}),
+      updatedAt: nowIso
+    };
+
+    let noteMsg: ChatMessage | null = null;
+    if (noteText) {
+      noteMsg = {
+        id: generateUUID(),
+        conversationId,
+        senderId: 'system',
+        senderName: updates.actorName || 'Group Admin',
+        text: noteText,
+        mediaType: 'none',
+        deliveryStatus: 'read',
+        readBy: updated.participants || [],
+        createdAt: nowIso
+      };
+      const existingMsgs = this.getMessages(conversationId);
+      this.saveMessages(conversationId, [...existingMsgs, noteMsg]);
+    }
+
+    allConvs[idx] = updated;
+    this.saveConversations([...allConvs]);
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      upsertSupabaseConversation(updated)
+        .then(saved => {
+          if (saved && noteMsg) {
+            upsertSupabaseMessage(noteMsg, updated).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+    return updated;
+  },
+
+  leaveGroupConversation(conversationId: string, userId: string, memberName?: string) {
+    const allConvs = this.getAllConversations();
+    const idx = allConvs.findIndex(c => c.id === conversationId);
+    if (idx === -1) return;
+    const conv = allConvs[idx];
+    const leavingLabel =
+      memberName ||
+      conv.participantDetails?.[userId]?.displayName ||
+      conv.participantDetails?.[userId]?.username ||
+      'A member';
+    const remaining = (conv.participants || []).filter(p => p !== userId);
+    if (remaining.length === 0) {
+      this.deleteConversation(conversationId);
+      return;
+    }
+    const nextDetails = { ...(conv.participantDetails || {}) };
+    delete nextDetails[userId];
+    const nextAdmins = (conv.adminIds || []).filter(id => id !== userId);
+    if (nextAdmins.length === 0 && remaining[0]) {
+      nextAdmins.push(remaining[0]);
+    }
+    const nowIso = new Date().toISOString();
+    const leaveText = `${leavingLabel} left the group`;
+    const updated: Conversation = {
+      ...conv,
+      participants: remaining,
+      participantDetails: nextDetails,
+      adminIds: nextAdmins,
+      ownerId: conv.ownerId === userId ? remaining[0] : conv.ownerId,
+      lastMessageText: leaveText,
+      lastMessageSenderId: 'system',
+      lastMessageAt: nowIso,
+      updatedAt: nowIso
+    };
+    const leaveMsg: ChatMessage = {
+      id: generateUUID(),
+      conversationId,
+      senderId: 'system',
+      senderName: leavingLabel,
+      text: leaveText,
+      mediaType: 'none',
+      deliveryStatus: 'read',
+      readBy: remaining,
+      createdAt: nowIso
+    };
+    // Remove group from leaving user's local list immediately, while syncing updated participants to Supabase
+    const localRemainingConvs = allConvs.filter(c => c.id !== conversationId);
+    this.saveConversations(localRemainingConvs);
+    try {
+      localStorage.removeItem(MESSAGES_STORAGE_KEY_PREFIX + conversationId);
+    } catch {
+      // quiet
+    }
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      upsertSupabaseConversation(updated)
+        .then(saved => {
+          if (saved) {
+            upsertSupabaseMessage(leaveMsg, updated).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+  },
+
   saveConversations(conversations: Conversation[]) {
     localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(conversations));
     notifyListeners();
@@ -988,6 +1344,11 @@ export const chatStore = {
       conversationId === 'conv_vault' ||
       (!liveDirectoryUser && Boolean(otherParticipantId?.startsWith('user_17')));
 
+    const isSoloPersonalSpace = Boolean(
+      (targetConv?.isGroup && targetConv.participants.length <= 1 && targetConv.participants.includes(senderId)) ||
+        (targetConv && this.isSelfConversation(targetConv, senderId))
+    );
+
     const isRecipientOnline = !browserOnline
       ? false
       : targetConv?.isGroup
@@ -1001,7 +1362,7 @@ export const chatStore = {
       : false;
 
     const initialDeliveryStatus: 'sent' | 'delivered' | 'read' =
-      senderId === 'system'
+      senderId === 'system' || isSoloPersonalSpace
         ? 'read'
         : isRecipientOnline
         ? 'delivered'
@@ -1491,6 +1852,17 @@ export const chatStore = {
   },
 
   deleteConversation(conversationId: string) {
+    const existing = this.getAllConversations().find(c => c.id === conversationId);
+    const myUid = this.getUserProfile().uid;
+    if (existing && myUid && (existing.id === getPersonalGroupId(myUid) || existing.isPersonalGroup)) {
+      try {
+        if (typeof localStorage !== 'undefined' && existing.id === getPersonalGroupId(myUid)) {
+          localStorage.setItem(`errorex_personal_group_deleted_${myUid}`, '1');
+        }
+      } catch {
+        // quiet
+      }
+    }
     const convs = this.getAllConversations().filter(c => c.id !== conversationId);
     this.saveConversations(convs);
     deleteSupabaseConversation(conversationId);

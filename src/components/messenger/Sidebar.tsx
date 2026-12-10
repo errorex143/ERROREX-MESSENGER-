@@ -30,6 +30,7 @@ interface SidebarProps {
   activeTab: MessengerTab;
   onSelectTab: (tab: MessengerTab) => void;
   unreadMessagesCount: number;
+  unreadGroupsCount?: number;
   pendingRequestsCount: number;
   onOpenSettingsModal?: () => void;
 }
@@ -38,6 +39,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   onSelectTab,
   unreadMessagesCount,
+  unreadGroupsCount = 0,
   pendingRequestsCount,
   onOpenSettingsModal
 }) => {
@@ -52,7 +54,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }> = [
     { id: 'chats', label: 'All Chats', mobileLabel: 'Chats', icon: MessageSquare, badge: unreadMessagesCount },
     { id: 'contacts', label: 'Contacts & Circle', mobileLabel: 'Contacts', icon: Users, badge: pendingRequestsCount },
-    { id: 'status', label: 'Status & Groups', mobileLabel: 'Status', icon: Sparkles },
+    { id: 'status', label: 'Status & Groups', mobileLabel: 'Status', icon: Sparkles, badge: unreadGroupsCount },
     { id: 'errorex_ai', label: 'ERROREX AI', mobileLabel: 'AI', icon: Bot },
     { id: 'settings', label: 'Settings', mobileLabel: 'Settings', icon: Settings }
   ];
@@ -180,6 +182,7 @@ export const MobileBottomNav: React.FC<SidebarProps> = ({
   activeTab,
   onSelectTab,
   unreadMessagesCount,
+  unreadGroupsCount = 0,
   pendingRequestsCount,
   onOpenSettingsModal
 }) => {
@@ -191,7 +194,7 @@ export const MobileBottomNav: React.FC<SidebarProps> = ({
   }> = [
     { id: 'chats', label: 'Chats', icon: MessageSquare, badge: unreadMessagesCount },
     { id: 'contacts', label: 'Contacts', icon: Users, badge: pendingRequestsCount },
-    { id: 'status', label: 'Status', icon: Sparkles },
+    { id: 'status', label: 'Status', icon: Sparkles, badge: unreadGroupsCount },
     { id: 'errorex_ai', label: 'AI', icon: Bot },
     { id: 'settings', label: 'Settings', icon: Settings }
   ];

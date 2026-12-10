@@ -377,7 +377,8 @@ export const AvatarCropModal: React.FC<AvatarCropModalProps> = ({
       ctx.drawImage(imgEl, -drawW / 2, -drawH / 2, drawW, drawH);
       ctx.restore();
 
-      onConfirm(canvas.toDataURL('image/jpeg', 0.9));
+      const quality = maxOut <= 400 ? 0.84 : 0.88;
+      onConfirm(canvas.toDataURL('image/jpeg', quality));
     } catch {
       setLoadError(
         'This photo cannot be cropped due to browser security rules. Please upload a photo from your device.'

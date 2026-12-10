@@ -11,8 +11,9 @@ import {
   handleFirestoreError,
   OperationType
 } from '../../lib/firebase';
-import { UserStatus, UserProfile, Friendship } from '../../types';
+import { UserStatus, UserProfile, Friendship, Conversation } from '../../types';
 import { GroupsView } from './GroupsView';
+import { ChatWindow } from './ChatWindow';
 import { OwnerBadge } from '../common/OwnerBadge';
 import { chatStore } from '../../lib/chatStore';
 import { getCollectionData, hydrateStandaloneFromSupabase } from '../../lib/standaloneApi';
@@ -37,6 +38,8 @@ interface StatusViewProps {
   currentUserId: string;
   currentUserProfile: UserProfile | null;
   onOpenGroupChat?: (conversationId: string) => void;
+  activeGroupId?: string | null;
+  onSelectGroupId?: (id: string | null) => void;
   friends?: UserProfile[];
 }
 
@@ -44,10 +47,16 @@ export const StatusView: React.FC<StatusViewProps> = ({
   currentUserId,
   currentUserProfile,
   onOpenGroupChat,
+  activeGroupId,
+  onSelectGroupId,
   friends = []
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<'status' | 'groups'>('status');
+  const [localGroupId, setLocalGroupId] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<UserStatus[]>([]);
+  const [groups, setGroups] = useState<Conversation[]>(() =>
+    chatStore.getConversations(currentUserId).filter(c => c.isGroup)
+  );
   const [activeStoryIndex, setActiveStoryIndex] = useState<number | null>(null);
 
   // Modal for new status
@@ -64,6 +73,30 @@ export const StatusView: React.FC<StatusViewProps> = ({
   );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Ensure the user's personal group is ready and stay synced with chatStore
+  useEffect(() => {
+    if (!currentUserId) return;
+    chatStore.ensurePersonalGroup(currentUserProfile || { uid: currentUserId });
+    const syncGroups = () => {
+      const list = chatStore
+        .getConversations(currentUserId)
+        .filter(c => c.isGroup)
+        .sort((a, b) => {
+          const aPersonal = chatStore.isPersonalGroup(a, currentUserId);
+          const bPersonal = chatStore.isPersonalGroup(b, currentUserId);
+          if (aPersonal && !bPersonal) return -1;
+          if (!aPersonal && bPersonal) return 1;
+          return (
+            new Date(b.lastMessageAt || b.updatedAt).getTime() -
+            new Date(a.lastMessageAt || a.updatedAt).getTime()
+          );
+        });
+      setGroups(list);
+    };
+    syncGroups();
+    return chatStore.subscribe(syncGroups);
+  }, [currentUserId, currentUserProfile?.uid, currentUserProfile?.displayName, currentUserProfile?.photoURL]);
 
   useEffect(() => {
     let isMounted = true;
@@ -220,6 +253,42 @@ export const StatusView: React.FC<StatusViewProps> = ({
     });
   const visibleStatuses = [...myStatuses, ...friendsStatuses];
 
+  const resolvedGroupId = activeGroupId !== undefined ? activeGroupId : localGroupId;
+  const activeGroupConv = resolvedGroupId
+    ? groups.find(g => g.id === resolvedGroupId)
+    : undefined;
+
+  const handleOpenGroupInsideStatus = (groupId: string | null) => {
+    if (groupId) {
+      chatStore.markAsRead(groupId, currentUserId);
+    }
+    if (onSelectGroupId) {
+      onSelectGroupId(groupId);
+    } else {
+      setLocalGroupId(groupId);
+    }
+    if (groupId && !onSelectGroupId) {
+      onOpenGroupChat?.(groupId);
+    }
+  };
+
+  const groupsUnreadTotal = groups.reduce((acc, g) => acc + (g.unreadCount || 0), 0);
+
+  if (activeGroupConv) {
+    return (
+      <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] overflow-hidden">
+        <ChatWindow
+          key={activeGroupConv.id}
+          conversation={activeGroupConv}
+          currentUserId={currentUserId}
+          currentUserName={currentUserProfile?.displayName || 'Member'}
+          alwaysShowBackButton
+          onCloseMobileChat={() => handleOpenGroupInsideStatus(null)}
+        />
+      </div>
+    );
+  }
+
   if (activeSubTab === 'groups') {
     return (
       <div className="flex-1 min-w-0 h-full flex flex-col bg-[var(--bg-window)] text-[var(--text-main)] select-none overflow-hidden transition-colors">
@@ -240,7 +309,12 @@ export const StatusView: React.FC<StatusViewProps> = ({
               className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 sm:px-4 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 border transition-all whitespace-nowrap shrink-0 bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm cursor-pointer"
             >
               <Users className="w-3.5 h-3.5" />
-              <span>Encrypted Groups</span>
+              <span>Personal Group{groups.length > 0 ? ` (${groups.length})` : ''}</span>
+              {groupsUnreadTotal > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[9px] font-mono font-bold tabular-nums">
+                  {groupsUnreadTotal}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -248,7 +322,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
         <GroupsView
           currentUserId={currentUserId}
           currentUserProfile={currentUserProfile}
-          onOpenGroupChat={onOpenGroupChat || (() => {})}
+          onOpenGroupChat={id => handleOpenGroupInsideStatus(id)}
           friends={friends}
         />
       </div>
@@ -274,7 +348,12 @@ export const StatusView: React.FC<StatusViewProps> = ({
           className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 sm:px-4 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 border transition-all whitespace-nowrap shrink-0 text-[var(--text-muted)] hover:text-[var(--text-main)] border-transparent hover:bg-neutral-200/60 dark:hover:bg-neutral-900 cursor-pointer"
         >
           <Users className="w-3.5 h-3.5" />
-          <span>Encrypted Groups</span>
+          <span>Personal Group{groups.length > 0 ? ` (${groups.length})` : ''}</span>
+          {groupsUnreadTotal > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[9px] font-mono font-bold tabular-nums">
+              {groupsUnreadTotal}
+            </span>
+          )}
         </button>
       </div>
 
@@ -343,6 +422,15 @@ export const StatusView: React.FC<StatusViewProps> = ({
             </div>
           )}
         </div>
+
+        {/* Personal & Friends Groups right inside Status */}
+        <GroupsView
+          embedded
+          currentUserId={currentUserId}
+          currentUserProfile={currentUserProfile}
+          onOpenGroupChat={id => handleOpenGroupInsideStatus(id)}
+          friends={friends}
+        />
 
         {/* Friends' Statuses */}
         <div>
