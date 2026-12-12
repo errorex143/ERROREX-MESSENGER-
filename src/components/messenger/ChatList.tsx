@@ -1,9 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Conversation, Friendship, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
-import { db, collection, onSnapshot } from '../../lib/firebase';
-import { getCollectionData } from '../../lib/standaloneApi';
-import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/supabaseSync';
+import { db, collection, onSnapshot, getCollectionData } from '../../lib/standaloneApi';
+import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/userPresence';
 import {
   canViewProfilePhoto,
   canViewBio,

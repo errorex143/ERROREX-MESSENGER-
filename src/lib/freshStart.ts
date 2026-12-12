@@ -1,4 +1,4 @@
-const FRESH_START_EPOCH = 'v3_fresh_start_20261127';
+const FRESH_START_EPOCH = 'v4_self_hosted_20261210';
 const EPOCH_STORAGE_KEY = 'errorex_reset_epoch';
 
 const EXACT_KEYS_TO_CLEAR = new Set([
@@ -12,6 +12,7 @@ const EXACT_KEYS_TO_CLEAR = new Set([
   'errorex_conversations_v5',
   'errorex_contacts_v5',
   'errorex_local_read_at_v5',
+  'errorex_permanent_owner_uid'
 ]);
 
 const PREFIXES_TO_CLEAR = [
@@ -20,8 +21,7 @@ const PREFIXES_TO_CLEAR = [
   'errorex_pin_cred_',
   'errorex_pin_set_',
   'errorex_unlocked_',
-  'errorex_force_pin_setup_',
-  'sb-',
+  'errorex_force_pin_setup_'
 ];
 
 function shouldClearKey(key: string): boolean {

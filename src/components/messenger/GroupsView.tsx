@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Conversation, Friendship, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
-import { getCollectionData } from '../../lib/standaloneApi';
+import { getCollectionData, collection, onSnapshot } from '../../lib/standaloneApi';
 import { isPermanentOwnerAccount } from '../../lib/privacyUtils';
 import { formatChatPreviewText } from '../common/CustomStickers';
 import { OwnerBadge } from '../common/OwnerBadge';
 import { AvatarCropModal } from '../common/AvatarCropModal';
+import { uploadDataUrlAsMedia } from '../../lib/apiClient';
 import {
   Layers,
   Plus,
@@ -14,6 +15,8 @@ import {
   X,
   Check,
   Lock,
+  Globe,
+  RefreshCw,
   Settings,
   Camera,
   Trash2,
@@ -42,11 +45,22 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   embedded = false
 }) => {
   const [groups, setGroups] = useState<Conversation[]>([]);
+  const [publicGroups, setPublicGroups] = useState<Conversation[]>(() => chatStore.getPublicGroups());
+  const [isRefreshingPublic, setIsRefreshingPublic] = useState(false);
+  const [joiningGroupId, setJoiningGroupId] = useState<string | null>(null);
+  const [joinError, setJoinError] = useState<string | null>(null);
   const [groupSearch, setGroupSearch] = useState('');
+  const [directoryProfiles, setDirectoryProfiles] = useState<UserProfile[]>(() =>
+    getCollectionData<UserProfile>('userProfiles')
+  );
+  const [storedFriendships, setStoredFriendships] = useState<Friendship[]>(() =>
+    getCollectionData<Friendship>('friendships')
+  );
 
   // Create group modal state
   const [isCreatingGroup, setIsCreatingGroup] = useState(false);
   const [createMode, setCreateMode] = useState<'personal' | 'friends'>('friends');
+  const [groupVisibility, setGroupVisibility] = useState<'public' | 'private'>('private');
   const [groupName, setGroupName] = useState('');
   const [groupDescription, setGroupDescription] = useState('');
   const [groupPhoto, setGroupPhoto] = useState('');
@@ -60,6 +74,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   const [editName, setEditName] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editPhoto, setEditPhoto] = useState('');
+  const [editVisibility, setEditVisibility] = useState<'public' | 'private'>('private');
   const [editMemberIds, setEditMemberIds] = useState<string[]>([]);
   const [editFriendSearch, setEditFriendSearch] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -71,8 +86,22 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   const editPhotoInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    const unsubProfiles = onSnapshot(collection(null, 'userProfiles'), (snap: any) => {
+      setDirectoryProfiles(snap.docs.map((d: any) => d.data() as UserProfile));
+    });
+    const unsubFriends = onSnapshot(collection(null, 'friendships'), (snap: any) => {
+      setStoredFriendships(snap.docs.map((d: any) => d.data() as Friendship));
+    });
+    return () => {
+      unsubProfiles();
+      unsubFriends();
+    };
+  }, []);
+
+  useEffect(() => {
     if (!currentUserId) return;
     chatStore.ensurePersonalGroup(currentUserProfile || { uid: currentUserId });
+    chatStore.refreshPublicGroups().catch(() => {});
 
     const syncGroups = () => {
       const list = chatStore
@@ -89,6 +118,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
           );
         });
       setGroups(list);
+      setPublicGroups(chatStore.getPublicGroups());
     };
 
     syncGroups();
@@ -96,8 +126,6 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   }, [currentUserId, currentUserProfile?.uid, currentUserProfile?.displayName, currentUserProfile?.photoURL]);
 
   // Build complete available friend choices (Friends prop + Friendships store + Permanent Owner ERROREX at top)
-  const directoryProfiles = getCollectionData<UserProfile>('userProfiles');
-  const storedFriendships = getCollectionData<Friendship>('friendships');
   const friendUidSet = new Set<string>();
   storedFriendships.forEach(f => {
     const users = Array.isArray(f.users) ? f.users : [f.user1Id, f.user2Id].filter(Boolean);
@@ -176,8 +204,12 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
     };
   };
 
-  const handleOpenCreateModal = (mode: 'personal' | 'friends' = 'friends') => {
+  const handleOpenCreateModal = (
+    mode: 'personal' | 'friends' = 'friends',
+    visibility: 'public' | 'private' = 'private'
+  ) => {
     setCreateMode(mode);
+    setGroupVisibility(mode === 'personal' ? 'private' : visibility);
     setGroupName(mode === 'personal' ? 'My Personal Group' : '');
     setGroupDescription(
       mode === 'personal'
@@ -192,7 +224,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
 
   useEffect(() => {
     if (initialOpenCreate) {
-      handleOpenCreateModal('friends');
+      handleOpenCreateModal('friends', 'private');
       onConsumeInitialCreate?.();
     }
   }, [initialOpenCreate, onConsumeInitialCreate]);
@@ -203,13 +235,16 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
 
     setIsSubmitting(true);
     try {
+      const effectiveVisibility: 'public' | 'private' =
+        createMode === 'personal' ? 'private' : groupVisibility;
       const chosenIds = createMode === 'personal' ? [] : selectedFriendIds;
       const chosenMembers = availableFriends.filter(f => chosenIds.includes(f.uid));
       const created = chatStore.createGroupConversation({
         groupName: groupName.trim(),
         groupDescription: groupDescription.trim(),
         groupPhoto,
-        isPersonalGroup: createMode === 'personal',
+        isPersonalGroup: effectiveVisibility === 'private' && createMode === 'personal',
+        groupVisibility: effectiveVisibility,
         creatorId: currentUserId,
         creatorProfile: currentUserProfile,
         members: chosenMembers
@@ -219,6 +254,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
       setGroupName('');
       setGroupDescription('');
       setGroupPhoto('');
+      setGroupVisibility('private');
       setSelectedFriendIds([]);
       setGroupSearch('');
       setRecentlyCreatedGroupId(created.id);
@@ -232,6 +268,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
     setEditName(grp.groupName || 'Group Conversation');
     setEditDescription(grp.groupDescription || '');
     setEditPhoto(grp.groupPhoto || '');
+    setEditVisibility(grp.groupVisibility === 'public' ? 'public' : 'private');
     setEditMemberIds(grp.participants.filter(p => p !== currentUserId));
     setEditFriendSearch('');
     setConfirmDeleteId(null);
@@ -272,13 +309,19 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
     });
 
     const trimmedName = editName.trim();
+    const prevVisibility = editingGroup.groupVisibility === 'public' ? 'public' : 'private';
+    const visibilityChanged = editVisibility !== prevVisibility;
     const nameChanged = trimmedName !== (editingGroup.groupName || '');
     const photoChanged = editPhoto !== (editingGroup.groupPhoto || '');
     const membersChanged =
       nextParticipants.length !== editingGroup.participants.length ||
       nextParticipants.some(p => !editingGroup.participants.includes(p));
 
-    const systemNote = nameChanged
+    const systemNote = visibilityChanged
+      ? `${actorName} set group privacy to ${
+          editVisibility === 'public' ? 'Public (Anyone can join)' : 'Private (Added members only)'
+        }`
+      : nameChanged
       ? `${actorName} changed group name to "${trimmedName}"`
       : photoChanged
       ? `${actorName} updated the group DP`
@@ -290,7 +333,8 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
       groupName: trimmedName,
       groupDescription: editDescription.trim(),
       groupPhoto: editPhoto,
-      isPersonalGroup: editingGroup.isPersonalGroup || nextParticipants.length <= 1,
+      groupVisibility: editVisibility,
+      isPersonalGroup: editVisibility === 'private' && nextParticipants.length <= 1,
       participants: nextParticipants,
       participantDetails: nextDetails,
       systemNote,
@@ -298,6 +342,36 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
     });
 
     setEditingGroup(null);
+  };
+
+  const handleRefreshPublicGroups = async () => {
+    setIsRefreshingPublic(true);
+    setJoinError(null);
+    try {
+      await chatStore.refreshPublicGroups();
+      setPublicGroups(chatStore.getPublicGroups());
+    } finally {
+      setIsRefreshingPublic(false);
+    }
+  };
+
+  const handleJoinPublicGroup = async (grp: Conversation) => {
+    setJoiningGroupId(grp.id);
+    setJoinError(null);
+    try {
+      const res = await chatStore.joinPublicGroup(
+        grp.id,
+        currentUserProfile || { uid: currentUserId }
+      );
+      if (!res.ok) {
+        setJoinError(res.error || 'Could not join group.');
+        return;
+      }
+      setRecentlyCreatedGroupId(grp.id);
+      onOpenGroupChat(grp.id);
+    } finally {
+      setJoiningGroupId(null);
+    }
   };
 
   const handleDeleteOrLeaveGroup = (grp: Conversation) => {
@@ -317,15 +391,24 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
   };
 
   const hasAnyPersonalGroup = groups.some(g => chatStore.isPersonalGroup(g, currentUserId));
-  const filteredGroups = groupSearch.trim()
+  const queryLower = groupSearch.trim().toLowerCase();
+  const filteredGroups = queryLower
     ? groups.filter(g => {
-        const q = groupSearch.trim().toLowerCase();
         return (
-          (g.groupName || '').toLowerCase().includes(q) ||
-          (g.groupDescription || '').toLowerCase().includes(q)
+          (g.groupName || '').toLowerCase().includes(queryLower) ||
+          (g.groupDescription || '').toLowerCase().includes(queryLower)
         );
       })
     : groups;
+  const discoverablePublicGroups = publicGroups.filter(g => {
+    if (!g.isGroup || g.groupVisibility !== 'public') return false;
+    if (Array.isArray(g.participants) && g.participants.includes(currentUserId)) return false;
+    if (!queryLower) return true;
+    return (
+      (g.groupName || '').toLowerCase().includes(queryLower) ||
+      (g.groupDescription || '').toLowerCase().includes(queryLower)
+    );
+  });
 
   return (
     <div
@@ -392,40 +475,41 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
         </div>
 
         {/* Groups List */}
-        <div className={embedded ? 'space-y-2.5' : 'mt-4 sm:mt-6 space-y-3'}>
-          {groups.length > 3 && (
+        <div className={embedded ? 'space-y-4' : 'mt-4 sm:mt-6 space-y-5'}>
+          {(groups.length > 2 || publicGroups.length > 0) && (
             <div className="relative max-w-sm">
               <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500 pointer-events-none" />
               <input
                 type="text"
                 value={groupSearch}
                 onChange={e => setGroupSearch(e.target.value)}
-                placeholder="Search groups by name..."
+                placeholder="Search my groups or public groups..."
                 className="w-full pl-8 pr-3 py-2 text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
               />
             </div>
           )}
 
           {groups.length === 0 ? (
-            <div className={`${embedded ? 'py-6' : 'py-14'} text-center text-neutral-500 space-y-3`}>
+            <div className={`${embedded ? 'py-6' : 'py-12'} text-center text-neutral-500 space-y-3`}>
               <Layers className="w-9 h-9 mx-auto opacity-30 text-[var(--accent-primary)]" />
-              <p className="text-xs">No groups yet. Create a personal group or add friends into a new group.</p>
+              <p className="text-xs">No groups joined yet. Create a Private or Public group, or join a Public group below.</p>
               <div className="flex items-center justify-center gap-2 flex-wrap">
                 <button
                   type="button"
-                  onClick={() => handleOpenCreateModal('friends')}
+                  onClick={() => handleOpenCreateModal('friends', 'private')}
                   className="px-4 py-2 rounded-xl gold-button-accent text-xs font-bold text-black cursor-pointer"
                 >
-                  Create Group with Friends
+                  Create Group
                 </button>
               </div>
             </div>
           ) : filteredGroups.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)] py-6 text-center">No groups match "{groupSearch}".</p>
+            <p className="text-xs text-[var(--text-muted)] py-4 text-center">No joined groups match "{groupSearch}".</p>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
               {filteredGroups.map(grp => {
                 const isPersonal = chatStore.isPersonalGroup(grp, currentUserId);
+                const isPublic = grp.groupVisibility === 'public';
                 const isSolo = grp.participants.length <= 1;
                 const isAdminOrOwner =
                   grp.ownerId === currentUserId ||
@@ -437,10 +521,12 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                     const prof = directoryProfiles.find(p => p.uid === pid);
                     return prof?.displayName || grp.participantDetails?.[pid]?.displayName || 'Member';
                   });
-                const membersLine = isSolo
-                  ? 'Only You · Private Space'
-                  : `${grp.participants.length} members · You, ${otherNames.slice(0, 2).join(', ')}${
-                      otherNames.length > 2 ? ` +${otherNames.length - 2}` : ''
+                const membersLine = isSolo && !isPublic
+                  ? 'Only You · Personal'
+                  : `${grp.participants.length} ${grp.participants.length === 1 ? 'member' : 'members'}${
+                      otherNames.length > 0
+                        ? ` · You, ${otherNames.slice(0, 2).join(', ')}${otherNames.length > 2 ? ` +${otherNames.length - 2}` : ''}`
+                        : ''
                     }`;
 
                 const isNew = recentlyCreatedGroupId === grp.id;
@@ -468,6 +554,8 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                             alt={grp.groupName || 'Group'}
                             className="w-full h-full object-cover"
                           />
+                        ) : isPublic ? (
+                          <Globe className="w-5 h-5" />
                         ) : isPersonal ? (
                           <Lock className="w-5 h-5" />
                         ) : (
@@ -475,26 +563,30 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                         )}
                       </div>
                       <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
                           <h2
                             onClick={() => onOpenGroupChat(grp.id)}
                             className="text-xs sm:text-sm font-bold text-[var(--text-main)] truncate cursor-pointer hover:text-[var(--accent-primary)]"
                           >
                             {grp.groupName || 'Personal Group'}
                           </h2>
-                          {isPersonal && (
-                            <span className="px-1.5 py-0.5 rounded bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold uppercase tracking-wider text-[var(--accent-primary)] shrink-0">
-                              Personal
-                            </span>
-                          )}
                           {unreadCount > 0 && (
                             <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[9px] font-mono font-bold tabular-nums shrink-0">
                               {unreadCount > 99 ? '99+' : unreadCount}
                             </span>
                           )}
                         </div>
-                        <p className="text-[10px] text-[var(--accent-primary)] font-mono mt-0.5 truncate tabular-nums">
-                          {membersLine}
+                        <p className="text-[10px] text-[var(--accent-primary)] font-mono mt-0.5 truncate tabular-nums flex items-center gap-1">
+                          {isPublic ? (
+                            <Globe className="w-2.5 h-2.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <Lock className="w-2.5 h-2.5 text-[var(--accent-primary)] shrink-0" />
+                          )}
+                          <span className={isPublic ? 'text-emerald-400 font-semibold shrink-0' : 'shrink-0'}>
+                            {isPublic ? 'Public' : isPersonal ? 'Personal' : 'Private'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="truncate">{membersLine}</span>
                         </p>
                         {grp.groupDescription && (
                           <p className="text-[10.5px] text-[var(--text-muted)] line-clamp-1 mt-0.5">
@@ -515,17 +607,17 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                           <button
                             type="button"
                             onClick={() => handleOpenEditModal(grp)}
-                            className="min-h-[34px] px-2.5 py-1.5 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[11px] font-semibold text-[var(--text-main)] flex items-center gap-1 cursor-pointer"
-                            title="Edit group name, DP & add/remove friends"
+                            className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[11px] font-semibold text-[var(--text-main)] flex items-center gap-1 cursor-pointer"
+                            title="Group settings, privacy (Public/Private), name, DP & members"
                           >
                             <Settings className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-                            <span>Manage</span>
+                            <span>Settings</span>
                           </button>
                         ) : (
                           <button
                             type="button"
                             onClick={() => handleDeleteOrLeaveGroup(grp)}
-                            className="min-h-[34px] px-2.5 py-1.5 rounded-xl bg-rose-950/20 border border-rose-500/30 hover:border-rose-500 text-[11px] font-semibold text-rose-400 flex items-center gap-1 cursor-pointer"
+                            className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-rose-950/20 border border-rose-500/30 hover:border-rose-500 text-[11px] font-semibold text-rose-400 flex items-center gap-1 cursor-pointer"
                             title="Leave this group"
                           >
                             <LogOut className="w-3.5 h-3.5" />
@@ -537,7 +629,7 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onOpenGroupChat(grp.id)}
-                        className="min-h-[34px] py-1.5 px-3 rounded-xl gold-button-accent text-[11px] font-bold text-black flex items-center gap-1.5 hover:gold-glow-sm cursor-pointer"
+                        className="min-h-[36px] py-1.5 px-3 rounded-xl gold-button-accent text-[11px] font-bold text-black flex items-center gap-1.5 hover:gold-glow-sm cursor-pointer"
                       >
                         <MessageSquare className="w-3.5 h-3.5" />
                         <span>Open Chat</span>
@@ -548,10 +640,102 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
               })}
             </div>
           )}
+
+          {/* Explore Public Groups (Anyone Can Join) */}
+          <div className="pt-3 border-t border-neutral-200 dark:border-white/5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-muted)] flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>Public Groups · Anyone Can Join ({discoverablePublicGroups.length})</span>
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={handleRefreshPublicGroups}
+                disabled={isRefreshingPublic}
+                className="min-h-[32px] px-2.5 py-1 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[11px] font-semibold text-[var(--text-main)] flex items-center gap-1 cursor-pointer shrink-0 disabled:opacity-60"
+                title="Refresh public groups"
+              >
+                <RefreshCw className={`w-3 h-3 ${isRefreshingPublic ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            {joinError && (
+              <p className="text-xs text-rose-400 bg-rose-950/25 border border-rose-500/30 rounded-xl px-3 py-2">
+                {joinError}
+              </p>
+            )}
+
+            {discoverablePublicGroups.length === 0 ? (
+              <p className="text-[11px] text-[var(--text-muted)] py-2">
+                {queryLower
+                  ? `No public groups match "${groupSearch}".`
+                  : 'No open public groups to join right now. Set any group setting to Public so anyone on ERROREX can join.'}
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
+                {discoverablePublicGroups.map(pubGrp => {
+                  const ownerDetail = pubGrp.ownerId ? pubGrp.participantDetails?.[pubGrp.ownerId] : undefined;
+                  const ownerProf = pubGrp.ownerId
+                    ? directoryProfiles.find(p => p.uid === pubGrp.ownerId)
+                    : undefined;
+                  const ownerName = ownerProf?.displayName || ownerDetail?.displayName || 'ERROREX Member';
+                  const isJoining = joiningGroupId === pubGrp.id;
+                  return (
+                    <div
+                      key={pubGrp.id}
+                      className="p-3.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] hover:border-emerald-500/50 transition-all flex flex-col justify-between shadow-sm min-w-0"
+                    >
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-11 h-11 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 font-bold text-sm shrink-0 overflow-hidden">
+                          {pubGrp.groupPhoto ? (
+                            <img
+                              src={pubGrp.groupPhoto}
+                              alt={pubGrp.groupName || 'Public Group'}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <Globe className="w-5 h-5" />
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <h4 className="text-xs sm:text-sm font-bold text-[var(--text-main)] truncate">
+                            {pubGrp.groupName || 'Public Group'}
+                          </h4>
+                          <p className="text-[10px] font-mono text-emerald-400 mt-0.5 truncate tabular-nums">
+                            Public · {pubGrp.participants.length} {pubGrp.participants.length === 1 ? 'member' : 'members'} · by {ownerName}
+                          </p>
+                          {pubGrp.groupDescription && (
+                            <p className="text-[10.5px] text-[var(--text-muted)] line-clamp-2 mt-1">
+                              {pubGrp.groupDescription}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="mt-3 pt-2.5 border-t border-neutral-200 dark:border-white/5 flex items-center justify-end">
+                        <button
+                          type="button"
+                          disabled={isJoining}
+                          onClick={() => handleJoinPublicGroup(pubGrp)}
+                          className="w-full min-h-[38px] py-1.5 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          <Globe className="w-3.5 h-3.5" />
+                          <span>{isJoining ? 'Joining...' : 'Join Public Group'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Create Personal / Friends Group Modal */}
+      {/* Create Personal / Friends / Public Group Modal */}
       {isCreatingGroup && (
         <div
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/85 backdrop-blur-md overflow-y-auto"
@@ -566,7 +750,11 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
 
             <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-white/5">
               <h2 className="text-sm font-display font-bold gold-gradient-text">
-                {createMode === 'personal' ? 'Create Personal Group' : 'Create Group with Friends'}
+                {createMode === 'personal'
+                  ? 'Create Personal Group'
+                  : groupVisibility === 'public'
+                  ? 'Create Public Group'
+                  : 'Create Private Group'}
               </h2>
               <button
                 type="button"
@@ -578,12 +766,15 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
               </button>
             </div>
 
-            {/* Mode Selector: Personal Solo vs With Friends */}
+            {/* Mode Selector: Personal Solo vs Multi-Member Group */}
             <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)]">
               <button
                 type="button"
-                onClick={() => setCreateMode('personal')}
-                className={`min-h-[36px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                onClick={() => {
+                  setCreateMode('personal');
+                  setGroupVisibility('private');
+                }}
+                className={`min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                   createMode === 'personal'
                     ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)]'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
@@ -595,15 +786,61 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setCreateMode('friends')}
-                className={`min-h-[36px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                className={`min-h-[38px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
                   createMode === 'friends'
                     ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)]'
                     : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
                 }`}
               >
                 <Users className="w-3.5 h-3.5" />
-                <span>Invite Friends</span>
+                <span>Friends / Community</span>
               </button>
+            </div>
+
+            {/* Group Privacy Setting: Private vs Public */}
+            <div className="p-2.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--text-main)]">
+                  Group Access Setting
+                </span>
+                <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                  {groupVisibility === 'public' ? 'Anyone can join' : 'Only added members'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--accent-border)]">
+                <button
+                  type="button"
+                  onClick={() => setGroupVisibility('private')}
+                  className={`min-h-[36px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    groupVisibility === 'private'
+                      ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Private (Personal)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGroupVisibility('public');
+                    if (createMode === 'personal') setCreateMode('friends');
+                  }}
+                  className={`min-h-[36px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    groupVisibility === 'public'
+                      ? 'bg-emerald-500/15 border border-emerald-500 text-emerald-400'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>Public</span>
+                </button>
+              </div>
+              <p className="text-[10.5px] text-[var(--text-muted)] leading-snug">
+                {groupVisibility === 'public'
+                  ? 'Public: Visible to all ERROREX users — anyone can join directly.'
+                  : 'Private: Hidden from public search — only members you add can join.'}
+              </p>
             </div>
 
             {/* Group Photo Uploader */}
@@ -790,15 +1027,16 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
             <div className="sm:hidden w-10 h-1 rounded-full bg-neutral-400/40 mx-auto -mt-1" />
 
             <div className="flex items-center justify-between pb-2 border-b border-neutral-200 dark:border-white/5">
-              <div className="flex items-center gap-1.5 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
                 <h2 className="text-sm font-display font-bold gold-gradient-text truncate">
-                  Manage Group
+                  Group Settings
                 </h2>
-                {chatStore.isPersonalGroup(editingGroup, currentUserId) && (
-                  <span className="px-1.5 py-0.5 rounded bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold uppercase text-[var(--accent-primary)]">
-                    Personal
-                  </span>
-                )}
+                <span className={`text-[10.5px] font-mono font-semibold flex items-center gap-1 shrink-0 ${
+                  editVisibility === 'public' ? 'text-emerald-400' : 'text-[var(--accent-primary)]'
+                }`}>
+                  {editVisibility === 'public' ? <Globe className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+                  <span>{editVisibility === 'public' ? 'Public' : 'Private'}</span>
+                </span>
               </div>
               <button
                 type="button"
@@ -881,6 +1119,49 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
                 placeholder="Private notes, circle updates..."
                 className="w-full px-3.5 py-2 text-sm sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
               />
+            </div>
+
+            {/* Group Access Setting: Private vs Public */}
+            <div className="p-2.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--text-main)]">
+                  Group Access Setting
+                </span>
+                <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                  {editVisibility === 'public' ? 'Anyone can join' : 'Only added members'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--accent-border)]">
+                <button
+                  type="button"
+                  onClick={() => setEditVisibility('private')}
+                  className={`min-h-[36px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    editVisibility === 'private'
+                      ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                  }`}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Private (Personal)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditVisibility('public')}
+                  className={`min-h-[36px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                    editVisibility === 'public'
+                      ? 'bg-emerald-500/15 border border-emerald-500 text-emerald-400'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>Public</span>
+                </button>
+              </div>
+              <p className="text-[10.5px] text-[var(--text-muted)] leading-snug">
+                {editVisibility === 'public'
+                  ? 'Public: Any ERROREX member can find and join this group.'
+                  : 'Private: Only members added by admins can be in this group.'}
+              </p>
             </div>
 
             {/* Add / Remove Members */}
@@ -1045,14 +1326,20 @@ export const GroupsView: React.FC<GroupsViewProps> = ({
             setCropSourceUrl(null);
             setCropTarget(null);
           }}
-          onConfirm={cropped => {
-            if (cropTarget === 'create') {
-              setGroupPhoto(cropped);
-            } else if (cropTarget === 'edit') {
-              setEditPhoto(cropped);
-            }
+          onConfirm={async cropped => {
+            const target = cropTarget;
             setCropSourceUrl(null);
             setCropTarget(null);
+            try {
+              const uploadedUrl = await uploadDataUrlAsMedia(cropped, 'group_dp.jpg', 'group');
+              if (target === 'create') {
+                setGroupPhoto(uploadedUrl);
+              } else if (target === 'edit') {
+                setEditPhoto(uploadedUrl);
+              }
+            } catch {
+              // keep existing photo on upload failure
+            }
           }}
         />
       )}

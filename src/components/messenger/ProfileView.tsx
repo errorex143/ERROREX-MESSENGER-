@@ -5,6 +5,7 @@ import { AvatarPreviewModal } from '../common/AvatarPreviewModal';
 import { AvatarCropModal } from '../common/AvatarCropModal';
 import { OwnerBadge } from '../common/OwnerBadge';
 import { isPermanentOwnerAccount } from '../../lib/privacyUtils';
+import { uploadDataUrlAsMedia } from '../../lib/apiClient';
 import {
   Camera,
   Check,
@@ -89,7 +90,7 @@ export const ProfileView: React.FC = () => {
       photoURL
     });
 
-    // Save to context / Firestore
+    // Save to context and standalone backend API
     try {
       await updateUserProfile({
         displayName: displayName.trim(),
@@ -394,13 +395,18 @@ export const ProfileView: React.FC = () => {
 
       <AvatarCropModal
         imageSrc={cropSourceUrl}
-        onConfirm={cropped => {
-          setPhotoURL(cropped);
+        onConfirm={async cropped => {
           setCropSourceUrl(null);
-          chatStore.saveUserProfile({ photoURL: cropped });
-          void updateUserProfile({ photoURL: cropped }).catch(() => {});
-          setMessage('Profile DP cropped and applied!');
-          setTimeout(() => setMessage(null), 3500);
+          try {
+            const uploadedUrl = await uploadDataUrlAsMedia(cropped, 'avatar.jpg', 'avatar');
+            setPhotoURL(uploadedUrl);
+            chatStore.saveUserProfile({ photoURL: uploadedUrl });
+            await updateUserProfile({ photoURL: uploadedUrl });
+            setMessage('Profile DP uploaded and applied!');
+            setTimeout(() => setMessage(null), 3500);
+          } catch (err: any) {
+            setMessage(err?.message || 'Failed to upload profile photo.');
+          }
         }}
         onCancel={() => setCropSourceUrl(null)}
       />

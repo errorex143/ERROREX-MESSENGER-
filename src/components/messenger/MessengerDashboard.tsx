@@ -9,6 +9,7 @@ import { ErrorexAiView } from './ErrorexAiView';
 import { ProfileView } from './ProfileView';
 import { SettingsView } from './SettingsView';
 import { SettingsModal } from './SettingsModal';
+import { AdminDashboard } from './AdminDashboard';
 import { Conversation, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
 import {
@@ -17,11 +18,10 @@ import {
   query,
   where,
   onSnapshot,
-  getDocs
-} from '../../lib/firebase';
-import { isSupabaseConfigured, initSupabaseRuntime } from '../../lib/supabase';
-import { fetchSupabaseUserProfiles, isLegacyTestAccount } from '../../lib/supabaseSync';
-import { getCollectionData } from '../../lib/standaloneApi';
+  getDocs,
+  getCollectionData
+} from '../../lib/standaloneApi';
+import { isLegacyTestAccount } from '../../lib/userPresence';
 import { sendFriendRequestOnce, acceptFriendRequestComplete, ensurePermanentOwnerFriendship } from '../../lib/socialActions';
 import { FriendRequest, Friendship } from '../../types';
 import { CrownLogo } from '../common/CrownLogo';
@@ -301,11 +301,11 @@ export const MessengerDashboard: React.FC = () => {
       });
       return () => unsub();
     } catch (e) {
-      console.warn('Firestore friend requests listener:', e);
+      console.warn('Friend requests listener:', e);
     }
   }, [currentUserId]);
 
-  // 3. Load friends list for direct chat launch (local + Supabase fallback + Permanent Owner auto-friend)
+  // 3. Load friends list for direct chat launch (local + backend fallback + Permanent Owner auto-friend)
   useEffect(() => {
     if (!currentUserId) return;
     let isMounted = true;
@@ -352,18 +352,6 @@ export const MessengerDashboard: React.FC = () => {
           profileMap.set(ownerProfile.uid, ownerProfile);
         }
 
-        if (profileMap.size < friendIds.length) {
-          await initSupabaseRuntime();
-          if (isSupabaseConfigured) {
-            const suUsers = await fetchSupabaseUserProfiles();
-            suUsers.forEach(u => {
-              if ((friendIds.includes(u.uid) || isPermanentOwnerAccount(u)) && u.uid !== currentUserId && !profileMap.has(u.uid)) {
-                profileMap.set(u.uid, u);
-              }
-            });
-          }
-        }
-
         const sortedFriends = Array.from(profileMap.values()).sort((a, b) => {
           const aOwner = isPermanentOwnerAccount(a);
           const bOwner = isPermanentOwnerAccount(b);
@@ -396,7 +384,7 @@ export const MessengerDashboard: React.FC = () => {
         unsubProfiles();
       };
     } catch (e) {
-      console.warn('Firestore friendships listener:', e);
+      console.warn('Friendships listener:', e);
     }
   }, [currentUserId]);
 
@@ -532,20 +520,6 @@ export const MessengerDashboard: React.FC = () => {
           memberMap.set(p.uid, p);
         }
       });
-
-      await initSupabaseRuntime();
-      if (isSupabaseConfigured) {
-        const suUsers = await fetchSupabaseUserProfiles();
-        suUsers.forEach(p => {
-          if (
-            p?.uid &&
-            !isLegacyTestAccount(p.uid, p.username, p.displayName) &&
-            !memberMap.has(p.uid)
-          ) {
-            memberMap.set(p.uid, p);
-          }
-        });
-      }
 
       const members = Array.from(memberMap.values());
       matchedMember = members.find(
@@ -1158,6 +1132,9 @@ export const MessengerDashboard: React.FC = () => {
 
         {/* Settings View (3 modes, 8 luxury colors, WhatsApp privacy, Secret PIN) */}
         {activeTab === 'settings' && <SettingsView />}
+
+        {/* Admin Dashboard (strictly server-enforced; shown only for admin accounts) */}
+        {activeTab === 'admin' && userProfile?.role === 'admin' && <AdminDashboard />}
         </div>
         </div>
       </div>

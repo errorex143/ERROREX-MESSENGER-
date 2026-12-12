@@ -1,4 +1,4 @@
-// Disguised Calculator Service Worker
+// Disguised Calculator Service Worker (Cloudflare Workers Web Push + /api/push/pending)
 // Supports:
 // 1. Real Web Push alerts even when the website is closed or user was offline
 // 2. Stealth Calculator logo notification (no message text or sender shown on status/lock bar)
@@ -114,8 +114,7 @@ self.addEventListener('message', event => {
         return {
           ...prev,
           uid: msg.uid || prev.uid || '',
-          supabaseUrl: msg.supabaseUrl || prev.supabaseUrl || '',
-          supabaseAnonKey: msg.supabaseAnonKey || prev.supabaseAnonKey || '',
+          accessToken: msg.accessToken !== undefined ? msg.accessToken : (prev.accessToken || ''),
           vibrateEnabled: msg.vibrateEnabled !== undefined ? msg.vibrateEnabled : (prev.vibrateEnabled ?? true),
           stealthCalculatorMode:
             msg.stealthCalculatorMode !== undefined
@@ -154,65 +153,45 @@ self.addEventListener('push', event => {
 
 async function pollUnreadMessagesInBackground() {
   const state = await readSwState();
-  if (!state || !state.uid || !state.supabaseUrl || !state.supabaseAnonKey) return;
-
-  const base = String(state.supabaseUrl).replace(/\/$/, '');
-  const headers = {
-    apikey: state.supabaseAnonKey,
-    Authorization: `Bearer ${state.supabaseAnonKey}`
-  };
+  if (!state || !state.uid) return;
 
   try {
-    const convUrl = `${base}/rest/v1/conversations?select=id,participants,last_message_at,last_message_sender_id&order=updated_at.desc&limit=25`;
-    const convRes = await fetch(convUrl, { headers });
-    if (!convRes.ok) return;
-    const convs = await convRes.json();
-    if (!Array.isArray(convs)) return;
-
-    const myConvIds = convs
-      .filter(c => Array.isArray(c.participants) && c.participants.includes(state.uid))
-      .map(c => c.id);
-
-    if (myConvIds.length === 0) return;
+    const headers = {};
+    if (state.accessToken) {
+      headers['Authorization'] = `Bearer ${state.accessToken}`;
+    }
+    const res = await fetch('/api/push/pending', {
+      method: 'GET',
+      credentials: 'include',
+      headers,
+      cache: 'no-store'
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const alerts = Array.isArray(data && data.alerts) ? data.alerts : [];
+    if (alerts.length === 0) return;
 
     const seenSet = new Set(state.seenIds || []);
-    const sinceIso = state.lastCheckedAt || new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const idList = myConvIds.slice(0, 15).join(',');
-    const msgUrl = `${base}/rest/v1/messages?select=id,conversation_id,sender_id,read_by,is_deleted,deleted_for_everyone,created_at&conversation_id=in.(${encodeURIComponent(
-      idList
-    )})&created_at=gt.${encodeURIComponent(sinceIso)}&order=created_at.desc&limit=20`;
+    const freshAlerts = alerts.filter(a => a && a.id && !seenSet.has(a.id));
 
-    const msgRes = await fetch(msgUrl, { headers });
-    if (!msgRes.ok) return;
-    const msgs = await msgRes.json();
-    if (!Array.isArray(msgs)) return;
-
-    const unseenIncoming = msgs.filter(m => {
-      if (!m || !m.id || seenSet.has(m.id)) return false;
-      if (m.sender_id === state.uid || m.sender_id === 'system') return false;
-      if (m.is_deleted || m.deleted_for_everyone) return false;
-      if (Array.isArray(m.read_by) && m.read_by.includes(state.uid)) return false;
-      return true;
-    });
-
-    if (unseenIncoming.length > 0) {
-      const latest = unseenIncoming[0];
+    if (freshAlerts.length > 0) {
+      const latest = freshAlerts[0];
       const built = buildStealthNotificationOptions({
-        alertType: 'message',
-        conversationId: latest.conversation_id,
-        tag: `calc-alert-${latest.conversation_id}`,
+        alertType: latest.alert_type || 'message',
+        conversationId: latest.conversation_id || null,
+        tag: latest.tag || `calc-alert-${latest.conversation_id || Date.now()}`,
         vibrateEnabled: state.vibrateEnabled !== false
       });
       await self.registration.showNotification(built.title, built.options);
 
-      unseenIncoming.forEach(m => seenSet.add(m.id));
+      freshAlerts.forEach(a => seenSet.add(a.id));
       await writeSwState({
         seenIds: Array.from(seenSet).slice(-200),
         lastCheckedAt: new Date().toISOString()
       });
     }
   } catch {
-    // quiet when still offline
+    // quiet when offline or unauthenticated
   }
 }
 

@@ -4,7 +4,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { THEMES } from '../../context/ThemeContext';
 import { PrivacySettings } from '../../types';
 import { chatStore } from '../../lib/chatStore';
-import { isPermanentProtectedEmail, isPermanentOwnerAccount } from '../../lib/privacyUtils';
+import { isPermanentOwnerAccount } from '../../lib/privacyUtils';
 import { AvatarCropModal } from '../common/AvatarCropModal';
 import { OwnerBadge } from '../common/OwnerBadge';
 import { NotificationSettingsCard } from '../common/NotificationSettingsCard';
@@ -28,7 +28,8 @@ import {
   Trash2,
   Mail
 } from 'lucide-react';
-import { updatePassword } from '../../lib/firebase';
+import { changeUserPassword } from '../../lib/standaloneApi';
+import { uploadDataUrlAsMedia } from '../../lib/apiClient';
 
 const HERALDIC_AVATARS = [
   'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
@@ -115,6 +116,7 @@ export const SettingsView: React.FC = () => {
   const [pinError, setPinError] = useState<string | null>(null);
 
   // Password change state
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [passwordLoading, setPasswordLoading] = useState(false);
   const [passwordMessage, setPasswordMessage] = useState<string | null>(null);
@@ -204,6 +206,10 @@ export const SettingsView: React.FC = () => {
     setPasswordMessage(null);
     setPasswordError(null);
 
+    if (!currentPassword) {
+      setPasswordError('Please enter your current password.');
+      return;
+    }
     if (newPassword.length < 6) {
       setPasswordError('Password must be at least 6 characters.');
       return;
@@ -213,8 +219,9 @@ export const SettingsView: React.FC = () => {
 
     setPasswordLoading(true);
     try {
-      await updatePassword(user, newPassword);
+      await changeUserPassword(currentPassword, newPassword);
       setPasswordMessage('Account password updated successfully!');
+      setCurrentPassword('');
       setNewPassword('');
     } catch (err: any) {
       setPasswordError(err.message || 'Failed to update password.');
@@ -915,6 +922,14 @@ export const SettingsView: React.FC = () => {
               <input
                 type="password"
                 required
+                value={currentPassword}
+                onChange={e => setCurrentPassword(e.target.value)}
+                placeholder="Current password"
+                className="w-full px-4 py-2 text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
+              />
+              <input
+                type="password"
+                required
                 value={newPassword}
                 onChange={e => setNewPassword(e.target.value)}
                 placeholder="New password (minimum 6 characters)"
@@ -947,7 +962,7 @@ export const SettingsView: React.FC = () => {
           </div>
 
           {/* Permanent Remove Account (Locked for permanent ERROREX root account) */}
-          {isPermanentProtectedEmail(user?.email) ? (
+          {isPermanentOwner ? (
             <div className="p-4 sm:p-5 rounded-2xl bg-[var(--bg-card)] border border-emerald-500/35 space-y-2 shadow-sm">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-xs font-bold text-emerald-500 dark:text-emerald-400 flex items-center gap-1.5">
@@ -1106,13 +1121,18 @@ export const SettingsView: React.FC = () => {
 
       <AvatarCropModal
         imageSrc={cropSourceUrl}
-        onConfirm={cropped => {
-          setPhotoURL(cropped);
+        onConfirm={async cropped => {
           setCropSourceUrl(null);
-          chatStore.saveUserProfile({ photoURL: cropped });
-          void updateUserProfile({ photoURL: cropped }).catch(() => {});
-          setProfileSavedNotice(true);
-          setTimeout(() => setProfileSavedNotice(false), 3000);
+          try {
+            const uploadedUrl = await uploadDataUrlAsMedia(cropped, 'avatar.jpg', 'avatar');
+            setPhotoURL(uploadedUrl);
+            chatStore.saveUserProfile({ photoURL: uploadedUrl });
+            await updateUserProfile({ photoURL: uploadedUrl });
+            setProfileSavedNotice(true);
+            setTimeout(() => setProfileSavedNotice(false), 3000);
+          } catch {
+            // keep existing photo on upload error
+          }
         }}
         onCancel={() => setCropSourceUrl(null)}
       />

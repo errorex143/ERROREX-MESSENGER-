@@ -1,112 +1,94 @@
-# ERROREX — Minimal Luxury Gold Calculator & Private Social Messenger
+# ERROREX — Self-Hosted Private Calculator & Encrypted Messenger
 
-An end-to-end, dual-layer privacy application. To casual observers and external inspection, ERROREX is a realistic, precision mathematical calculator. For authorized account holders, entering their unique **8-digit secret PIN** and pressing equals (`=`) unlocks a private, end-to-end encrypted social messenger.
+ERROREX is a self-hosted web application pairing a working luxury calculator facade with a full real-time private messenger unlocked via an 8-digit secret PIN.
 
----
+## Architecture
 
-## 💎 Design Direction: Minimal Luxury Gold
-
-- **Jet Black & Obsidian Canvas**: Deep `#050507` backdrop with subtle golden radial lighting and dark marble texturing.
-- **Metallic Gold Accent Hierarchy**: Primary Imperial Gold (`#D4AF37`), Antique Gold (`#AA7C11`), and soft golden glows.
-- **8 Selectable Royal Themes**:
-  1. Royal Gold (Default)
-  2. Emerald Green
-  3. Ocean Blue
-  4. Royal Purple
-  5. Rose Pink
-  6. Sunset Orange
-  7. Electric Blue
-  8. Teal
-- **Dual-Mode System**: Instant toggle between Jet Black Luxury and Pearlescent Light modes.
-- **Original Brand Identity**: Heraldic crown logo crest with custom serif wordmark and tabular numeric display.
+- **Frontend**: React 19, Vite, Tailwind CSS v4, TypeScript
+- **Backend API**: Node.js + Express (`server.ts` / `src/server/routes.ts`)
+- **Database**: Self-hosted PostgreSQL (`migrations/001_init.sql`)
+- **Realtime**: Authenticated WebSocket server (`ws` on `/ws` in `src/server/realtime.ts`)
+- **Media Storage**: Disk storage outside web root (`UPLOAD_DIR`, default `./data/uploads`), served only via authorized `/api/media/:id` endpoints with HTTP `Range` support
+- **Security**: `scrypt` password & PIN hashing with timing-safe comparison, HTTP-only signed session cookies (`errorex_sid`), brute-force rate limiting, server-side role checks, and zero third-party BaaS dependencies
 
 ---
 
-## 🔒 The Secret 8-Digit PIN Architecture
+## Prerequisites on Your VPS
 
-1. **Account Registration**: Every user creates an account (via Email/Password or Google Sign-In) and registers an individual 8-digit numeric PIN.
-2. **Cryptographic Protection**:
-   - The PIN is **never** stored in plain text.
-   - Salted with 32 bytes of cryptographically secure random bytes.
-   - Hashed using PBKDF2 (SHA-512, 100,000 iterations).
-   - Rate-limited server-side (max 5 failed attempts with exponential lockout to prevent brute-force attacks).
-   - Time-safe comparison via `crypto.timingSafeEqual` to eliminate timing leaks.
-3. **Innocent Camouflage Logic**:
-   - When any number or mathematical expression is evaluated with `=`, the server checks if it matches the current user's PIN.
-   - If correct: The application smoothly unlocks into the private messenger.
-   - If incorrect: The calculator calculates and displays the mathematical answer normally. **No error message, no alert, and no clue that a hidden vault exists.**
+- **Node.js** 20+ (`node -v`)
+- **PostgreSQL** 14+ (`psql --version`)
+- **PM2** (optional, recommended for daemonizing): `npm install -g pm2`
+- **Nginx / Caddy** (recommended for HTTPS TLS termination + WebSocket proxy)
 
 ---
 
-## 🚀 Features Overview
+## Step-by-Step Deployment
 
-### 1. The Luxury Calculator Facade
-- Precision arithmetic calculations with decimal support.
-- Mathematical operations: addition, subtraction, multiplication, division, percentages, negation (`±`), and backspace (`⌫`).
-- Full physical keyboard and touch support (`0-9`, `+`, `-`, `*`, `/`, `Enter`, `Escape`, `Backspace`).
-- Formula history line and high-contrast tabular readout.
-
-### 2. Private Social Messenger
-- **Chats**: 1-to-1 direct messaging and multi-user group councils.
-- **Real-Time Messaging**: Real-time snapshot updates via Cloud Firestore.
-- **Voice Memos**: Native in-browser audio recording with duration timers and voice memo audio player.
-- **Media Attachments**: Image, video, and file sharing with inline previews.
-- **Reactions & Replies**: Quote-replies and instant emoji reactions (`❤️`, `👍`, `🔥`, `😂`).
-- **Editing & Deletion**: Author-controlled message modification and revocation.
-
-### 3. Voice & Video Calling (WebRTC)
-- Direct peer-to-peer audio and video calls.
-- STUN server configuration (`stun:stun.l.google.com:19302`).
-- Real-time incoming call modal with audio visualizer, call timer, camera toggle, and mute/unmute.
-- Complete transmission call logs and quick-dial shortcuts.
-
-### 4. 24-Hour Ephemeral Stories (Status)
-- Post text stories with colored backgrounds or photo updates with captions.
-- Automated 24-hour expiration filtering.
-- Visual story browser with step progress and author controls.
-
-### 5. Friends, Directory & Groups
-- Global registered user directory search by `@username` or display name.
-- Friend request system with Accept, Reject, and Cancel workflows.
-- Group council creation with multi-member invitations and group admin roles.
-
-### 6. Emergency & Privacy Controls
-- **Instant Lock**: One-click "Lock Application" button in the messenger returns immediately to the innocent calculator.
-- **Zero Session Leak**: Page refresh defaults back to the locked calculator state.
-
----
-
-## 🛠️ Technology Stack
-
-- **Frontend**: React 19, TypeScript, Tailwind CSS v4, Lucide Icons, Motion.
-- **Backend**: Node.js, Express, Vite middleware integration (`server.ts`).
-- **Database & Auth**: Google Cloud Firestore, Firebase Authentication, Cloud Storage.
-- **P2P Calling**: WebSockets / WebRTC RTCPeerConnection with STUN signaling.
-- **Security**: Hardened `firestore.rules` with strict schema validation.
-
----
-
-## 📦 Setup & Deployment
-
-### Local Development
+### 1. Install Dependencies & Configure Environment
 ```bash
-# 1. Install dependencies
 npm install
-
-# 2. Run dev server (Express backend + Vite)
-npm run dev
+cp .env.example .env
 ```
+Edit `.env` and set:
+- `DATABASE_URL` pointing to your local or managed PostgreSQL database
+- `SESSION_SECRET` (`openssl rand -hex 32`)
+- `APP_URL` (your public domain, e.g. `https://messenger.yourdomain.com`)
+- `COOKIE_SECURE="true"` when serving over HTTPS
 
-### Production Build
+### 2. Create Database & Run SQL Migration
 ```bash
-# Build frontend and compile backend
-npm run build
+# Example PostgreSQL setup
+sudo -u postgres psql -c "CREATE USER errorex_user WITH PASSWORD 'your_strong_password';"
+sudo -u postgres psql -c "CREATE DATABASE errorex_db OWNER errorex_user;"
 
-# Start production server
-npm start
+# Apply schema migration
+npm run migrate
 ```
 
-### Free-Tier Hosting (Firebase Spark Plan / Cloud Run)
-1. Firebase Authentication: Enable **Email/Password** and **Google** providers in the Firebase Console.
-2. Cloud Firestore: Deploy `firestore.rules` using the Firebase CLI (`firebase deploy --only firestore:rules`).
-3. Hosting: Deploy frontend static build to Firebase Hosting or run the Node full-stack server on Google Cloud Run or Railway.
+### 3. Create Initial Administrator Account
+You have two options:
+- **Option A (Web UI)**: Start the server, open the Calculator, tap `=` / Lock icon to open Auth, and complete **Initial Setup • Claim Server Admin** (available only while zero admin accounts exist).
+- **Option B (CLI)**:
+```bash
+ADMIN_EMAIL="admin@yourdomain.com" ADMIN_PASSWORD="StrongPassword123" npm run setup-admin
+```
+
+### 4. Build & Run
+```bash
+npm run build
+npm run start
+```
+Or with PM2:
+```bash
+npm run build
+pm2 start ecosystem.config.cjs
+pm2 save
+```
+
+### 5. Connect Complete Backup to Cloudflare (R2 + Optional Worker D1/R2)
+Every database table (users, chats, messages, groups, friends, 24h statuses, settings) and every uploaded media file can be backed up, mirrored live, and restored via Cloudflare:
+1. Create a private R2 bucket (and optionally deploy `/cloudflare` with D1 + R2 using `npx wrangler deploy`).
+2. Add your Cloudflare credentials to `.env`:
+   - Direct R2: `CF_ACCOUNT_ID`, `CF_R2_BUCKET`, `CF_R2_ACCESS_KEY_ID`, `CF_R2_SECRET_ACCESS_KEY`
+   - Optional Cloudflare Worker (D1 + R2): `CF_WORKER_URL`, `CF_BACKUP_TOKEN`
+3. Restart the server and open **Admin Console → Cloudflare Backup** to test connectivity, run one-click complete backups, enable scheduled backups, or restore from any Cloudflare snapshot.
+
+### 6. Nginx Reverse Proxy Example (HTTP + WebSocket)
+```nginx
+server {
+    listen 80;
+    server_name messenger.yourdomain.com;
+
+    client_max_body_size 30M;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```

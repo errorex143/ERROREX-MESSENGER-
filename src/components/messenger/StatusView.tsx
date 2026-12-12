@@ -8,15 +8,15 @@ import {
   addDoc,
   deleteDoc,
   doc,
-  handleFirestoreError,
-  OperationType
-} from '../../lib/firebase';
+  getCollectionData,
+  hydrateStandaloneFromBackend
+} from '../../lib/standaloneApi';
+import { uploadMediaFile, apiFetch } from '../../lib/apiClient';
 import { UserStatus, UserProfile, Friendship, Conversation } from '../../types';
 import { GroupsView } from './GroupsView';
 import { ChatWindow } from './ChatWindow';
 import { OwnerBadge } from '../common/OwnerBadge';
 import { chatStore } from '../../lib/chatStore';
-import { getCollectionData, hydrateStandaloneFromSupabase } from '../../lib/standaloneApi';
 import {
   canViewUserStatus,
   canViewProfilePhoto,
@@ -65,6 +65,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
   const [statusText, setStatusText] = useState('');
   const [statusBgColor, setStatusBgColor] = useState('#18181B');
   const [mediaDataUrl, setMediaDataUrl] = useState<string | null>(null);
+  const [statusMediaFile, setStatusMediaFile] = useState<File | null>(null);
   const [caption, setCaption] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -101,10 +102,10 @@ export const StatusView: React.FC<StatusViewProps> = ({
   useEffect(() => {
     let isMounted = true;
     const hydrateDirectory = async () => {
-      await hydrateStandaloneFromSupabase(currentUserId).catch(() => {});
+      await hydrateStandaloneFromBackend(currentUserId).catch(() => {});
       const localList = getCollectionData<UserProfile>('userProfiles');
       try {
-        const res = await fetch('/api/users');
+        const res = await apiFetch('/api/users');
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data = await res.json();
@@ -159,7 +160,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
         setStatuses(list);
       },
       err => {
-        handleFirestoreError(err, OperationType.GET, 'statuses');
+        console.warn('Failed to subscribe statuses:', err);
       }
     );
     return () => unsub();
@@ -168,33 +169,41 @@ export const StatusView: React.FC<StatusViewProps> = ({
   // Handle file select
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onloadend = () => {
-      setMediaDataUrl(reader.result as string);
-      setStatusType('image');
-    };
+    if (mediaDataUrl && mediaDataUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(mediaDataUrl);
+    }
+    const previewUrl = URL.createObjectURL(file);
+    setStatusMediaFile(file);
+    setMediaDataUrl(previewUrl);
+    setStatusType('image');
   };
 
   // Create Status
   const handlePublishStatus = async () => {
     if (statusType === 'text' && !statusText.trim()) return;
-    if (statusType === 'image' && !mediaDataUrl) return;
+    if (statusType === 'image' && !statusMediaFile && !mediaDataUrl) return;
 
     setIsSubmitting(true);
     const now = new Date();
     const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000); // 24 hours
 
     try {
+      let uploadedMediaUrl = '';
+      if (statusType === 'image' && statusMediaFile) {
+        const uploaded = await uploadMediaFile(statusMediaFile, 'status');
+        uploadedMediaUrl = uploaded.url;
+      }
+
       await addDoc(collection(db, 'statuses'), {
         userId: currentUserId,
         userName: currentUserProfile?.displayName || 'Member',
         userPhoto: currentUserProfile?.photoURL || '',
         type: statusType,
         text: statusText.trim(),
-        mediaUrl: mediaDataUrl || '',
+        mediaUrl: uploadedMediaUrl,
         caption: caption.trim(),
         bgColor: statusBgColor,
         viewers: [],
@@ -202,13 +211,18 @@ export const StatusView: React.FC<StatusViewProps> = ({
         expiresAt: expires.toISOString()
       });
 
+      if (mediaDataUrl && mediaDataUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(mediaDataUrl);
+      }
+
       // Reset
       setIsCreatingStatus(false);
       setStatusText('');
+      setStatusMediaFile(null);
       setMediaDataUrl(null);
       setCaption('');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'statuses');
+      console.warn('Failed to publish status:', err);
     } finally {
       setIsSubmitting(false);
     }
@@ -222,7 +236,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
         setActiveStoryIndex(null);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `statuses/${statusId}`);
+      console.warn('Failed to delete status:', err);
     }
   };
 
@@ -255,7 +269,8 @@ export const StatusView: React.FC<StatusViewProps> = ({
 
   const resolvedGroupId = activeGroupId !== undefined ? activeGroupId : localGroupId;
   const activeGroupConv = resolvedGroupId
-    ? groups.find(g => g.id === resolvedGroupId)
+    ? groups.find(g => g.id === resolvedGroupId) ||
+      chatStore.getConversations(currentUserId).find(g => g.isGroup && g.id === resolvedGroupId)
     : undefined;
 
   const handleOpenGroupInsideStatus = (groupId: string | null) => {
@@ -309,7 +324,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
               className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 sm:px-4 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 border transition-all whitespace-nowrap shrink-0 bg-[var(--accent-surface)] border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm cursor-pointer"
             >
               <Users className="w-3.5 h-3.5" />
-              <span>Personal Group{groups.length > 0 ? ` (${groups.length})` : ''}</span>
+              <span>Groups{groups.length > 0 ? ` (${groups.length})` : ''}</span>
               {groupsUnreadTotal > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[9px] font-mono font-bold tabular-nums">
                   {groupsUnreadTotal}
@@ -348,7 +363,7 @@ export const StatusView: React.FC<StatusViewProps> = ({
           className="min-h-[34px] sm:min-h-[40px] py-1.5 px-3 sm:px-4 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 border transition-all whitespace-nowrap shrink-0 text-[var(--text-muted)] hover:text-[var(--text-main)] border-transparent hover:bg-neutral-200/60 dark:hover:bg-neutral-900 cursor-pointer"
         >
           <Users className="w-3.5 h-3.5" />
-          <span>Personal Group{groups.length > 0 ? ` (${groups.length})` : ''}</span>
+          <span>Groups{groups.length > 0 ? ` (${groups.length})` : ''}</span>
           {groupsUnreadTotal > 0 && (
             <span className="px-1.5 py-0.5 rounded-full bg-[var(--accent-primary)] text-black text-[9px] font-mono font-bold tabular-nums">
               {groupsUnreadTotal}

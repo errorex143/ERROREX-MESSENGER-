@@ -1,18 +1,9 @@
 import { FriendRequest, Friendship, UserProfile } from '../types';
-import { getCollectionData, saveCollectionData } from './standaloneApi';
-import {
-  generateUUID,
-  getDeterministicFriendshipId,
-  isLegacyTestAccount,
-  upsertSupabaseFriendRequest,
-  resolvePairSupabaseFriendRequests,
-  upsertSupabaseFriendship
-} from './supabaseSync';
+import { apiRequest } from './apiClient';
+import { getCollectionData, mergeCollectionByKey, saveCollectionData } from './standaloneApi';
+import { generateUUID, getDeterministicFriendshipId, isLegacyTestAccount } from './userPresence';
 import { isPermanentOwnerAccount } from './privacyUtils';
 import { chatStore } from './chatStore';
-import { triggerPushNotificationForUsers } from './notifications';
-
-let lastEnsuredOwnerKey = '';
 
 export async function ensurePermanentOwnerFriendship(
   currentUserId: string,
@@ -36,15 +27,6 @@ export async function ensurePermanentOwnerFriendship(
     return ownerProfile || null;
   }
 
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('errorex_permanent_owner_uid', ownerProfile.uid);
-    }
-  } catch {
-    // quiet
-  }
-
-  const pairKey = `${currentUserId}::${ownerProfile.uid}`;
   const friendships = getCollectionData<Friendship>('friendships');
   const existingFriendship = friendships.find(f => {
     const pair = Array.isArray(f.users) ? f.users : [f.user1Id, f.user2Id];
@@ -62,12 +44,7 @@ export async function ensurePermanentOwnerFriendship(
       createdAt: nowIso
     };
     saveCollectionData('friendships', [...friendships, ownerFriendship]);
-    upsertSupabaseFriendship(ownerFriendship).catch(() => {});
-  } else if (lastEnsuredOwnerKey !== pairKey) {
-    upsertSupabaseFriendship(existingFriendship).catch(() => {});
   }
-
-  lastEnsuredOwnerKey = pairKey;
 
   if (ownerProfile.username) {
     const existingContacts = chatStore.getContacts();
@@ -79,7 +56,7 @@ export async function ensurePermanentOwnerFriendship(
       chatStore.addContact({
         name: ownerProfile.displayName || 'ERROREX',
         username: cleanOwnerUsername,
-        bio: ownerProfile.bio || 'Official ERROREX Owner',
+        bio: ownerProfile.bio || 'Official ERROREX Admin',
         photoURL: ownerProfile.photoURL || undefined
       });
     }
@@ -93,11 +70,15 @@ export async function acceptFriendRequestComplete(
   currentUserId: string,
   partnerProfile?: Partial<UserProfile> | null
 ): Promise<void> {
+  await apiRequest(`/api/friends/requests/${req.id}/respond`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'accept' })
+  });
+
   const nowIso = new Date().toISOString();
   const isIncomingToMe = req.receiverId === currentUserId;
   const partnerUid = isIncomingToMe ? req.senderId : req.receiverId;
 
-  // 1. Resolve this request and any duplicate/reverse pending requests between the same pair immediately
   const allReqs = getCollectionData<FriendRequest>('friendRequests');
   const nextReqs = allReqs.map(r => {
     const isExact = r.id === req.id;
@@ -110,15 +91,11 @@ export async function acceptFriendRequestComplete(
     }
     return r;
   });
-  if (!nextReqs.some(r => r.id === req.id)) {
-    nextReqs.push({ ...req, status: 'accepted', updatedAt: nowIso });
-  }
   saveCollectionData('friendRequests', nextReqs);
 
-  // 2. Ensure a single deduplicated Friendship record exists locally
   const sortedPair = [req.senderId, req.receiverId].sort();
   const allFriendships = getCollectionData<Friendship>('friendships');
-  let friendship = allFriendships.find(f => {
+  const exists = allFriendships.some(f => {
     const pair = [f.user1Id, f.user2Id].filter(Boolean).sort();
     return (
       (pair[0] === sortedPair[0] && pair[1] === sortedPair[1]) ||
@@ -126,8 +103,8 @@ export async function acceptFriendRequestComplete(
     );
   });
 
-  if (!friendship) {
-    friendship = {
+  if (!exists) {
+    const friendship: Friendship = {
       id: getDeterministicFriendshipId(sortedPair[0], sortedPair[1]),
       user1Id: sortedPair[0],
       user2Id: sortedPair[1],
@@ -137,7 +114,6 @@ export async function acceptFriendRequestComplete(
     saveCollectionData('friendships', [...allFriendships, friendship]);
   }
 
-  // 3. Ensure partner profile is present in local userProfiles & Contacts Book immediately
   const profiles = getCollectionData<UserProfile>('userProfiles');
   const existingProfile = profiles.find(p => p.uid === partnerUid);
   const resolvedName =
@@ -183,13 +159,23 @@ export async function acceptFriendRequestComplete(
     bio: resolvedBio,
     photoURL: resolvedPhoto || undefined
   });
+}
 
-  // 4. Persist completely to Supabase (requests + pair cleanup + friendship)
-  await Promise.all([
-    upsertSupabaseFriendRequest({ ...req, status: 'accepted' }),
-    resolvePairSupabaseFriendRequests(req.senderId, req.receiverId, 'accepted'),
-    upsertSupabaseFriendship(friendship)
-  ]);
+export async function respondToFriendRequest(
+  requestId: string,
+  action: 'accept' | 'reject' | 'cancel'
+): Promise<void> {
+  await apiRequest(`/api/friends/requests/${requestId}/respond`, {
+    method: 'POST',
+    body: JSON.stringify({ action })
+  });
+
+  const nextStatus =
+    action === 'accept' ? 'accepted' : action === 'reject' ? 'rejected' : 'cancelled';
+  const nextReqs = getCollectionData<FriendRequest>('friendRequests').map(r =>
+    r.id === requestId ? { ...r, status: nextStatus, updatedAt: new Date().toISOString() } : r
+  );
+  saveCollectionData('friendRequests', nextReqs);
 }
 
 export async function sendFriendRequestOnce(params: {
@@ -199,68 +185,50 @@ export async function sendFriendRequestOnce(params: {
   senderPhoto?: string;
   receiverUser: UserProfile;
 }): Promise<{ outcome: 'sent' | 'already_pending' | 'already_friends' | 'auto_accepted' }> {
-  const { senderId, senderName, senderUsername, senderPhoto, receiverUser } = params;
+  const { senderId, receiverUser } = params;
   const receiverId = receiverUser.uid;
   if (!senderId || !receiverId || senderId === receiverId) {
     return { outcome: 'already_friends' };
   }
 
-  // Permanent ERROREX Owner is automatically friends with everyone
   if (isPermanentOwnerAccount(receiverUser)) {
     await ensurePermanentOwnerFriendship(senderId, [receiverUser]);
     return { outcome: 'already_friends' };
   }
 
-  // 1. Check if already friends
-  const friendships = getCollectionData<Friendship>('friendships');
-  const isFriend = friendships.some(
-    f => Array.isArray(f.users) && f.users.includes(senderId) && f.users.includes(receiverId)
-  );
-  if (isFriend) {
-    return { outcome: 'already_friends' };
+  const res = await apiRequest<{
+    outcome: 'sent' | 'already_pending' | 'already_friends' | 'auto_accepted';
+    request?: FriendRequest;
+  }>('/api/friends/requests', {
+    method: 'POST',
+    body: JSON.stringify({ receiverId })
+  });
+
+  if (res.request) {
+    mergeCollectionByKey('friendRequests', [res.request], 'id', false);
+  } else if (res.outcome === 'auto_accepted') {
+    const friendsRes = await apiRequest<{ friendships: any[] }>('/api/friends').catch(() => null);
+    if (friendsRes?.friendships) {
+      mergeCollectionByKey('friendships', friendsRes.friendships, 'id', true);
+    }
+    const reqsRes = await apiRequest<{ requests: any[] }>('/api/friends/requests').catch(() => null);
+    if (reqsRes?.requests) {
+      mergeCollectionByKey('friendRequests', reqsRes.requests, 'id', true);
+    }
+  } else if (res.outcome === 'sent') {
+    const nowIso = new Date().toISOString();
+    const fallbackReq: FriendRequest = {
+      id: generateUUID(),
+      senderId,
+      senderName: params.senderName || 'User',
+      senderUsername: params.senderUsername || 'member',
+      senderPhoto: params.senderPhoto || '',
+      receiverId,
+      status: 'pending',
+      createdAt: nowIso
+    };
+    mergeCollectionByKey('friendRequests', [fallbackReq], 'id', false);
   }
 
-  const allReqs = getCollectionData<FriendRequest>('friendRequests');
-
-  // 2. If the other user already sent us a pending request, accept it completely right away
-  const incomingPending = allReqs.find(
-    r => r.senderId === receiverId && r.receiverId === senderId && r.status === 'pending'
-  );
-  if (incomingPending) {
-    await acceptFriendRequestComplete(incomingPending, senderId, receiverUser);
-    return { outcome: 'auto_accepted' };
-  }
-
-  // 3. If we already sent a pending request once, ensure it is synced without duplicating
-  const existingOutgoing = allReqs.find(
-    r => r.senderId === senderId && r.receiverId === receiverId && r.status === 'pending'
-  );
-  if (existingOutgoing) {
-    upsertSupabaseFriendRequest(existingOutgoing).catch(() => {});
-    return { outcome: 'already_pending' };
-  }
-
-  // 4. Create single canonical friend request & notify recipient via stealth push
-  const nowIso = new Date().toISOString();
-  const newReq: FriendRequest & { updatedAt?: string } = {
-    id: generateUUID(),
-    senderId,
-    senderName: senderName || 'User',
-    senderUsername: senderUsername || 'member',
-    senderPhoto: senderPhoto || '',
-    receiverId,
-    status: 'pending',
-    createdAt: nowIso,
-    updatedAt: nowIso
-  };
-
-  saveCollectionData('friendRequests', [...allReqs, newReq]);
-  await upsertSupabaseFriendRequest(newReq);
-
-  triggerPushNotificationForUsers([receiverId], {
-    alertType: 'friend_request',
-    tag: `calc-req-${newReq.id}`
-  }).catch(() => {});
-
-  return { outcome: 'sent' };
+  return { outcome: res.outcome };
 }

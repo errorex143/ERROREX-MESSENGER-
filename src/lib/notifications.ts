@@ -1,4 +1,4 @@
-// Cross-device (Mobile, Tablet, Laptop/Desktop) Stealth Calculator & Web Push Notification Manager
+import { getFreshAccessToken, getStoredSessionToken } from './apiClient';
 
 export interface NotificationPrefs {
   soundEnabled: boolean;
@@ -107,8 +107,6 @@ export function registerNotificationServiceWorker(): Promise<ServiceWorkerRegist
 
 export async function syncServiceWorkerState(config: {
   uid?: string;
-  supabaseUrl?: string;
-  supabaseAnonKey?: string;
   seenIds?: string[];
   vibrateEnabled?: boolean;
   stealthCalculatorMode?: boolean;
@@ -117,15 +115,16 @@ export async function syncServiceWorkerState(config: {
   try {
     const reg = await registerNotificationServiceWorker();
     const target = reg?.active || navigator.serviceWorker.controller;
+    const accessToken = await getFreshAccessToken().catch(() => null);
     if (target) {
       target.postMessage({
         type: 'ERROREX_SYNC_CONFIG',
         ...config,
+        ...(accessToken ? { accessToken } : {}),
         lastCheckedAt: new Date().toISOString()
       });
     }
     if (reg) {
-      // Register background & periodic sync where supported (Android Chrome / Desktop Chromium)
       const regAny = reg as unknown as {
         sync?: { register: (tag: string) => Promise<void> };
         periodicSync?: { register: (tag: string, opts: { minInterval: number }) => Promise<void> };
@@ -171,7 +170,10 @@ export async function subscribeBrowserToWebPush(uid: string): Promise<boolean> {
       (await registerNotificationServiceWorker()) || (await navigator.serviceWorker.ready);
     if (!reg || !reg.pushManager) return false;
 
-    const keyRes = await fetch('/api/push/vapid-public-key', { cache: 'no-store' });
+    const keyRes = await fetch('/api/push/vapid-public-key', {
+      cache: 'no-store',
+      credentials: 'include'
+    });
     const contentType = keyRes.headers.get('content-type') || '';
     if (!keyRes.ok || !contentType.includes('application/json')) return false;
     const keyData = await keyRes.json();
@@ -186,9 +188,14 @@ export async function subscribeBrowserToWebPush(uid: string): Promise<boolean> {
       });
     }
 
+    const token = getStoredSessionToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
     const subRes = await fetch('/api/push/subscribe', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
+      credentials: 'include',
       body: JSON.stringify({ uid, subscription })
     });
     return subRes.ok;
@@ -208,10 +215,15 @@ export async function triggerPushNotificationForUsers(
   if (!Array.isArray(recipientIds) || recipientIds.length === 0) return;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   try {
+    const token = getStoredSessionToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+
     await fetch('/api/push/notify', {
       method: 'POST',
       keepalive: true,
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers,
       body: JSON.stringify({
         recipientIds,
         alertType: opts?.alertType || 'message',
@@ -220,7 +232,7 @@ export async function triggerPushNotificationForUsers(
       })
     });
   } catch {
-    // quiet on offline or static deploy
+    // quiet on offline
   }
 }
 

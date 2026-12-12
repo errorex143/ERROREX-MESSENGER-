@@ -1,6 +1,6 @@
 import React, { useEffect } from 'react';
 import { X, Lock, ShieldCheck, User } from 'lucide-react';
-import { formatLastSeenStatus } from '../../lib/supabaseSync';
+import { formatLastSeenStatus } from '../../lib/userPresence';
 import { OwnerBadge } from './OwnerBadge';
 
 export interface AvatarPreviewTarget {

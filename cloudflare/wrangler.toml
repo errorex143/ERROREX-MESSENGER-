@@ -1,0 +1,20 @@
+name = "errorex-backup-worker"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+
+# Create D1 database first:
+#   npx wrangler d1 create errorex-backup-db
+# Then paste your database_id below:
+[[d1_databases]]
+binding = "DB"
+database_name = "errorex-backup-db"
+database_id = "REPLACE_WITH_YOUR_CLOUDFLARE_D1_DATABASE_ID"
+
+# Create R2 private bucket first:
+#   npx wrangler r2 bucket create errorex-complete-backups
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "errorex-complete-backups"
+
+# Required secret (do NOT put token in wrangler.toml):
+#   npx wrangler secret put CF_BACKUP_TOKEN

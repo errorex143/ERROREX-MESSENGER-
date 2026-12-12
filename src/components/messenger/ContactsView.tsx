@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { ContactItem, FriendRequest, Friendship, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
-import { db, collection, onSnapshot } from '../../lib/firebase';
-import { getCollectionData } from '../../lib/standaloneApi';
-import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/supabaseSync';
+import { db, collection, onSnapshot, getCollectionData } from '../../lib/standaloneApi';
+import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/userPresence';
+import { uploadDataUrlAsMedia } from '../../lib/apiClient';
 import { sendFriendRequestOnce, acceptFriendRequestComplete } from '../../lib/socialActions';
 import {
   canViewLastSeen,
@@ -864,9 +864,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       <AvatarPreviewModal target={dpPreviewTarget} onClose={() => setDpPreviewTarget(null)} />
       <AvatarCropModal
         imageSrc={cropSourceUrl}
-        onConfirm={cropped => {
-          setPhotoURL(cropped);
+        onConfirm={async cropped => {
           setCropSourceUrl(null);
+          try {
+            const uploadedUrl = await uploadDataUrlAsMedia(cropped, 'contact_dp.jpg', 'avatar');
+            setPhotoURL(uploadedUrl);
+          } catch {
+            // keep existing photo on upload error
+          }
         }}
         onCancel={() => setCropSourceUrl(null)}
       />

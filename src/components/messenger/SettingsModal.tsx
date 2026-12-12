@@ -3,7 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useTheme, THEMES } from '../../context/ThemeContext';
 import { ThemeName, ColorMode, PrivacySettings } from '../../types';
 import { chatStore } from '../../lib/chatStore';
-import { isPermanentProtectedEmail, isPermanentOwnerAccount } from '../../lib/privacyUtils';
+import { isPermanentOwnerAccount } from '../../lib/privacyUtils';
 import { AvatarCropModal } from '../common/AvatarCropModal';
 import { OwnerBadge } from '../common/OwnerBadge';
 import { NotificationSettingsCard } from '../common/NotificationSettingsCard';
@@ -28,7 +28,8 @@ import {
   Mail,
   Crop
 } from 'lucide-react';
-import { updatePassword } from '../../lib/firebase';
+import { changeUserPassword } from '../../lib/standaloneApi';
+import { uploadDataUrlAsMedia } from '../../lib/apiClient';
 
 const HERALDIC_AVATARS = [
   'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
@@ -83,6 +84,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<'appearance' | 'privacy' | 'profile' | 'pin'>(initialTab);
 
   // Account Password Change State
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [passwordLoading, setPasswordLoading] = useState(false);
   const [passwordMessage, setPasswordMessage] = useState<string | null>(null);
@@ -92,6 +94,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     e.preventDefault();
     setPasswordMessage(null);
     setPasswordError(null);
+    if (!currentPassword) {
+      setPasswordError('Please enter your current password.');
+      return;
+    }
     if (newPassword.length < 6) {
       setPasswordError('Password must be at least 6 characters.');
       return;
@@ -99,9 +105,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setPasswordLoading(true);
     try {
       if (user) {
-        await updatePassword(user, newPassword);
+        await changeUserPassword(currentPassword, newPassword);
       }
       setPasswordMessage('Account password updated successfully!');
+      setCurrentPassword('');
       setNewPassword('');
       setTimeout(() => setPasswordMessage(null), 3500);
     } catch (err: any) {
@@ -957,6 +964,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <input
                     type="password"
                     required
+                    value={currentPassword}
+                    onChange={e => setCurrentPassword(e.target.value)}
+                    placeholder="Current password"
+                    className="w-full px-3.5 py-2.5 sm:py-2 text-base sm:text-xs rounded-xl bg-[var(--input-bg)] border border-[var(--input-border)] focus:border-[var(--accent-primary)] text-[var(--text-main)] focus:outline-none"
+                  />
+                  <input
+                    type="password"
+                    required
                     value={newPassword}
                     onChange={e => setNewPassword(e.target.value)}
                     placeholder="New password (minimum 6 characters)"
@@ -964,7 +979,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                   <button
                     type="submit"
-                    disabled={passwordLoading || newPassword.length < 6}
+                    disabled={passwordLoading || !currentPassword || newPassword.length < 6}
                     className="min-h-[40px] py-2 px-4 rounded-xl gold-button text-xs font-semibold text-[var(--accent-primary)] disabled:opacity-50 cursor-pointer"
                   >
                     {passwordLoading ? 'Updating...' : 'Save New Password'}
@@ -991,7 +1006,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               {/* Permanent Remove Account (Locked for permanent ERROREX root account) */}
-              {isPermanentProtectedEmail(user?.email) ? (
+              {isPermanentOwner ? (
                 <div
                   ref={deleteSectionRef}
                   className="p-4 rounded-2xl bg-[var(--bg-card)] border border-emerald-500/35 space-y-2 shadow-sm"
@@ -1171,13 +1186,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
       <AvatarCropModal
         imageSrc={cropSourceUrl}
-        onConfirm={cropped => {
-          setPhotoURL(cropped);
+        onConfirm={async cropped => {
           setCropSourceUrl(null);
-          chatStore.saveUserProfile({ photoURL: cropped });
-          void updateUserProfile({ photoURL: cropped }).catch(() => {});
-          setProfileMessage('Profile DP cropped and applied!');
-          setTimeout(() => setProfileMessage(null), 3000);
+          try {
+            const uploadedUrl = await uploadDataUrlAsMedia(cropped, 'avatar.jpg', 'avatar');
+            setPhotoURL(uploadedUrl);
+            chatStore.saveUserProfile({ photoURL: uploadedUrl });
+            await updateUserProfile({ photoURL: uploadedUrl });
+            setProfileMessage('Profile DP uploaded and applied!');
+            setTimeout(() => setProfileMessage(null), 3000);
+          } catch (err: any) {
+            setProfileMessage(err?.message || 'Failed to upload profile photo.');
+          }
         }}
         onCancel={() => setCropSourceUrl(null)}
       />

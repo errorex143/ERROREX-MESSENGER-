@@ -1,34 +1,15 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import {
-  auth,
-  db,
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  fbSignOut,
-  handleFirestoreError,
-  OperationType,
-  testConnection
-} from '../lib/firebase';
+import { apiRequest } from '../lib/apiClient';
 import {
   StandaloneUser,
   standaloneAuth,
+  hydrateStandaloneFromBackend,
   syncUserToDirectory,
-  hydrateStandaloneFromSupabase
+  stopStandaloneRealtime
 } from '../lib/standaloneApi';
-import { supabase, isSupabaseConfigured, initSupabaseRuntime } from '../lib/supabase';
-import {
-  generateSaltHex,
-  hashPinClient,
-  upsertSupabasePinCredential,
-  fetchSupabasePinCredential,
-  isLegacyTestAccount,
-  sendOfflineBeacon
-} from '../lib/supabaseSync';
+import { isLegacyTestAccount, sendOfflineBeacon } from '../lib/userPresence';
 import { chatStore } from '../lib/chatStore';
 import { ensurePermanentOwnerFriendship } from '../lib/socialActions';
-import { isPermanentProtectedEmail } from '../lib/privacyUtils';
 import { UserProfile } from '../types';
 
 interface AuthContextType {
@@ -56,298 +37,108 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isUnlocked, setIsUnlocked] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
 
-  useEffect(() => {
-    testConnection();
-  }, []);
-
-  const fetchUserProfile = async (currentUser: StandaloneUser) => {
-    const path = `userProfiles/${currentUser.uid}`;
+  const hydrateUserSession = async (currentUser: StandaloneUser) => {
     try {
-      await initSupabaseRuntime();
-      if (isPermanentProtectedEmail(currentUser.email)) {
-        try {
-          localStorage.setItem('errorex_permanent_owner_uid', currentUser.uid);
-        } catch {
-          // quiet
-        }
+      const meRes = await apiRequest<{ user: UserProfile }>('/api/auth/me').catch(() => null);
+      const serverUser = meRes?.user || null;
+
+      const effectivePrivacy =
+        serverUser?.privacySettings || chatStore.getPrivacySettings();
+      const activeProfile: UserProfile = {
+        uid: currentUser.uid,
+        username: serverUser?.username || currentUser.username || 'member',
+        displayName: serverUser?.displayName || currentUser.displayName || 'Member',
+        email: serverUser?.email || currentUser.email || '',
+        role: serverUser?.role || currentUser.role || 'member',
+        isPermanentOwner: Boolean(
+          serverUser?.isPermanentOwner || serverUser?.role === 'admin' || currentUser.isPermanentOwner
+        ),
+        hasPin: Boolean(serverUser?.hasPin ?? currentUser.hasPin),
+        photoURL: serverUser?.photoURL ?? currentUser.photoURL ?? '',
+        bio: serverUser?.bio || currentUser.bio || 'Available on ERROREX',
+        privacySettings: effectivePrivacy,
+        isOnline: true,
+        lastSeen: serverUser?.lastSeen || new Date().toISOString(),
+        createdAt: serverUser?.createdAt || new Date().toISOString()
+      };
+
+      setUserProfile(activeProfile);
+      chatStore.saveUserProfile(activeProfile);
+      chatStore.ensureSelfConversation(activeProfile);
+      if (effectivePrivacy) {
+        localStorage.setItem('errorex_privacy_v5', JSON.stringify(effectivePrivacy));
       }
-      const snap = await getDoc(doc(db, 'userProfiles', currentUser.uid));
-      let activeProfile: UserProfile;
-
-      if (snap.exists()) {
-        const data = snap.data() as UserProfile & { email?: string };
-        const effectivePrivacy = data.privacySettings || chatStore.getPrivacySettings();
-        const isPermanentRoot = isPermanentProtectedEmail(currentUser.email || data.email);
-        activeProfile = {
-          ...data,
-          uid: currentUser.uid,
-          email: currentUser.email || data.email || '',
-          isPermanentOwner: Boolean(data.isPermanentOwner || isPermanentRoot),
-          displayName:
-            data.displayName ||
-            currentUser.displayName ||
-            (isPermanentRoot ? 'ERROREX' : currentUser.email?.split('@')[0]) ||
-            'Member',
-          photoURL: data.photoURL || currentUser.photoURL || '',
-          privacySettings: effectivePrivacy,
-          isOnline: true,
-          lastSeen: new Date().toISOString()
-        };
-        setUserProfile(activeProfile);
-        chatStore.saveUserProfile(activeProfile);
-        chatStore.ensureSelfConversation(activeProfile);
-        if (data.privacySettings) {
-          localStorage.setItem('errorex_privacy_v5', JSON.stringify(data.privacySettings));
-        }
-        await updateDoc(doc(db, 'userProfiles', currentUser.uid), {
-          displayName: activeProfile.displayName,
-          photoURL: activeProfile.photoURL,
-          privacySettings: effectivePrivacy,
-          isPermanentOwner: activeProfile.isPermanentOwner,
-          isOnline: true,
-          lastSeen: activeProfile.lastSeen,
-          email: currentUser.email || data.email || ''
-        });
-        await syncUserToDirectory({ ...activeProfile, email: currentUser.email || data.email || '' });
-      } else {
-        const isPermanentRoot = isPermanentProtectedEmail(currentUser.email);
-        const baseName = isPermanentRoot
-          ? 'errorex'
-          : (currentUser.displayName || currentUser.email?.split('@')[0] || `user_${currentUser.uid.slice(0, 5)}`)
-              .toLowerCase()
-              .replace(/[^a-z0-9_]/g, '_')
-              .slice(0, 20) || `user_${currentUser.uid.slice(0, 5)}`;
-
-        activeProfile = {
-          uid: currentUser.uid,
-          username: baseName,
-          displayName: currentUser.displayName || (isPermanentRoot ? 'ERROREX' : baseName),
-          email: currentUser.email || '',
-          isPermanentOwner: isPermanentRoot,
-          photoURL: currentUser.photoURL || '',
-          bio: 'Available on ERROREX',
-          privacySettings: chatStore.getPrivacySettings(),
-          createdAt: new Date().toISOString(),
-          isOnline: true,
-          lastSeen: new Date().toISOString()
-        };
-        await setDoc(doc(db, 'userProfiles', currentUser.uid), {
-          ...activeProfile,
-          email: currentUser.email || ''
-        });
-        setUserProfile(activeProfile);
-        chatStore.saveUserProfile(activeProfile);
-        chatStore.ensureSelfConversation(activeProfile);
-        await syncUserToDirectory({ ...activeProfile, email: currentUser.email || '' });
-      }
-
       localStorage.setItem('errorex_last_uid', currentUser.uid);
 
-      // Hydrate Supabase social directory, friend requests, statuses, and chats
       await Promise.all([
-        hydrateStandaloneFromSupabase(currentUser.uid),
-        chatStore.hydrateFromSupabase(currentUser.uid)
+        hydrateStandaloneFromBackend(currentUser.uid),
+        chatStore.hydrateFromBackend(currentUser.uid)
       ]);
       await ensurePermanentOwnerFriendship(currentUser.uid);
       chatStore.ensureSelfConversation(activeProfile);
-      // Push any pending local chats/messages created while offline
-      await chatStore.syncPendingToSupabase(currentUser.uid);
     } catch (err) {
-      handleFirestoreError(err, OperationType.GET, path);
+      console.warn('[Auth] Profile hydrate notice:', err);
     }
   };
 
   const checkHasPin = async (currentUser: StandaloneUser) => {
-    await initSupabaseRuntime();
-
-    // If user just reset their password via Forgot Password, prompt Calculator PIN selection once
-    if (
-      typeof sessionStorage !== 'undefined' &&
-      sessionStorage.getItem(`errorex_force_pin_setup_${currentUser.uid}`) === 'true'
-    ) {
-      setHasPin(false);
-      return;
-    }
-
-    // 1. Check local encrypted PIN credential or local flag
-    const localCredRaw = localStorage.getItem(`errorex_pin_cred_${currentUser.uid}`);
-    const localFlag = localStorage.getItem(`errorex_pin_set_${currentUser.uid}`) === 'true';
-    if (localCredRaw || localFlag) {
-      setHasPin(true);
-      return;
-    }
-
-    // 2. Check Supabase user_credentials (works across devices & Cloudflare Pages deployments)
     try {
-      const suCred = await fetchSupabasePinCredential(currentUser.uid);
-      if (suCred && suCred.hasPin && suCred.pinHash) {
-        localStorage.setItem(`errorex_pin_cred_${currentUser.uid}`, JSON.stringify(suCred));
+      const res = await apiRequest<{ hasPin: boolean }>('/api/pin/status');
+      const has = Boolean(res.hasPin);
+
+      setHasPin(has);
+      if (has) {
         localStorage.setItem(`errorex_pin_set_${currentUser.uid}`, 'true');
-        setHasPin(true);
-        return;
+      } else {
+        localStorage.removeItem(`errorex_pin_set_${currentUser.uid}`);
       }
+      return;
     } catch {
-      // ignore and continue
+      const localFlag = localStorage.getItem(`errorex_pin_set_${currentUser.uid}`) === 'true';
+      setHasPin(currentUser.hasPin ?? localFlag);
     }
-
-    // 3. Check Express backend /api/has-pin ONLY if response is genuine JSON
-    try {
-      const idToken = await currentUser.getIdToken();
-      const res = await fetch('/api/has-pin', {
-        headers: { Authorization: `Bearer ${idToken}` }
-      });
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = await res.json();
-        const has = Boolean(data.hasPin);
-        setHasPin(has);
-        if (has) {
-          localStorage.setItem(`errorex_pin_set_${currentUser.uid}`, 'true');
-        }
-        return;
-      }
-    } catch {
-      // Static hosting (Cloudflare Pages) does not expose /api/has-pin
-    }
-
-    // No PIN configured yet -> user will be prompted with Step 2 (PinSetupScreen) once
-    setHasPin(false);
   };
 
   useEffect(() => {
-    // Clean up any legacy test user session
     const oldSession = localStorage.getItem('errorex_session');
     if (oldSession && isLegacyTestAccount(oldSession)) {
       localStorage.removeItem('errorex_session');
     }
-    const oldUser = localStorage.getItem('errorex_standalone_user');
-    if (oldUser) {
-      try {
-        const parsed = JSON.parse(oldUser);
-        if (isLegacyTestAccount(parsed.uid, parsed.username, parsed.displayName)) {
-          localStorage.removeItem('errorex_standalone_user');
-        }
-      } catch {
-        localStorage.removeItem('errorex_standalone_user');
-      }
-    }
 
-    let suSubscription: { unsubscribe: () => void } | null = null;
     let isMounted = true;
-    const isOAuthCallbackUrl =
-      typeof window !== 'undefined' &&
-      (window.location.search.includes('code=') ||
-        window.location.hash.includes('access_token=') ||
-        window.location.hash.includes('refresh_token='));
 
-    const unsubscribe = auth.onAuthStateChanged(async (currentUser: StandaloneUser | null) => {
+    const handleUserChange = async (currentUser: StandaloneUser | null) => {
       if (!isMounted) return;
       if (currentUser) {
         setUser(currentUser);
-        await Promise.all([fetchUserProfile(currentUser), checkHasPin(currentUser)]);
+        await Promise.all([hydrateUserSession(currentUser), checkHasPin(currentUser)]);
         if (!isMounted) return;
-        const isSessionUnlocked = localStorage.getItem(`errorex_unlocked_${currentUser.uid}`);
-        setIsUnlocked(isSessionUnlocked === 'true');
+        const isSessionUnlocked = localStorage.getItem(`errorex_unlocked_${currentUser.uid}`) === 'true';
+        setIsUnlocked(isSessionUnlocked);
         if (isMounted) setLoading(false);
       } else {
-        const savedStandalone = localStorage.getItem('errorex_standalone_user');
-        if (savedStandalone) {
-          try {
-            const parsed = JSON.parse(savedStandalone);
-            if (parsed.uid && !isLegacyTestAccount(parsed.uid, parsed.username, parsed.displayName)) {
-              const restored: StandaloneUser = {
-                ...parsed,
-                getIdToken: async () => `token_${parsed.uid}`
-              };
-              setUser(restored);
-              await Promise.all([fetchUserProfile(restored), checkHasPin(restored)]);
-              if (!isMounted) return;
-              const isSessionUnlocked = localStorage.getItem(`errorex_unlocked_${restored.uid}`);
-              setIsUnlocked(isSessionUnlocked === 'true');
-              setLoading(false);
-              return;
-            } else {
-              localStorage.removeItem('errorex_standalone_user');
-            }
-          } catch {
-            // ignore
-          }
-        }
         setUser(null);
         setUserProfile(null);
         setHasPin(null);
         setIsUnlocked(false);
-        // If returning from OAuth redirect, allow Supabase session check below to finish first
-        if (!isOAuthCallbackUrl && isMounted) {
-          setLoading(false);
-        }
       }
+    };
+
+    const unsubscribe = standaloneAuth.onAuthStateChanged(u => {
+      void handleUserChange(u);
     });
 
-    // Initialize runtime Supabase config & attach Google OAuth / session listener
-    initSupabaseRuntime()
-      .then(async () => {
+    standaloneAuth
+      .restoreSession()
+      .then(restored => {
         if (!isMounted) return;
-        if (!isSupabaseConfigured || !supabase) {
-          if (isMounted) setLoading(false);
-          return;
+        if (!restored) {
+          setUser(null);
+          setUserProfile(null);
+          setHasPin(null);
+          setIsUnlocked(false);
+          setLoading(false);
         }
-
-        try {
-          if (typeof window !== 'undefined' && window.location.search.includes('code=')) {
-            await supabase.auth.exchangeCodeForSession(window.location.href).catch(() => {});
-          }
-          const { data } = await supabase.auth.getSession();
-          const suUser = data?.session?.user;
-          if (suUser && suUser.user_metadata?.errorex_deleted === true) {
-            await supabase.auth.signOut().catch(() => {});
-          } else if (suUser && !standaloneAuth.currentUser) {
-            const mapped: StandaloneUser = {
-              uid: suUser.id,
-              email: suUser.email || null,
-              displayName:
-                suUser.user_metadata?.full_name ||
-                suUser.user_metadata?.display_name ||
-                suUser.email?.split('@')[0] ||
-                'Member',
-              photoURL: suUser.user_metadata?.avatar_url || '',
-              emailVerified: Boolean(suUser.email_confirmed_at),
-              getIdToken: async () => data.session?.access_token || `token_${suUser.id}`
-            };
-            standaloneAuth.setCurrentUser(mapped);
-            if (isOAuthCallbackUrl && typeof window !== 'undefined') {
-              window.history.replaceState({}, document.title, window.location.pathname);
-            }
-          }
-        } finally {
-          if (isMounted) setLoading(false);
-        }
-
-        const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
-          if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user) {
-            const suUser = session.user;
-            if (suUser.user_metadata?.errorex_deleted === true) {
-              supabase?.auth.signOut().catch(() => {});
-              return;
-            }
-            if (standaloneAuth.currentUser?.uid !== suUser.id) {
-              const mapped: StandaloneUser = {
-                uid: suUser.id,
-                email: suUser.email || null,
-                displayName:
-                  suUser.user_metadata?.full_name ||
-                  suUser.user_metadata?.display_name ||
-                  suUser.email?.split('@')[0] ||
-                  'Member',
-                photoURL: suUser.user_metadata?.avatar_url || '',
-                emailVerified: Boolean(suUser.email_confirmed_at),
-                getIdToken: async () => session.access_token || `token_${suUser.id}`
-              };
-              standaloneAuth.setCurrentUser(mapped);
-            }
-          }
-        });
-        suSubscription = authListener.subscription;
       })
       .catch(() => {
         if (isMounted) setLoading(false);
@@ -356,67 +147,56 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => {
       isMounted = false;
       unsubscribe();
-      suSubscription?.unsubscribe();
     };
   }, []);
 
-  // Real-time online / offline presence, tab visibility, unload beacon, and auto-sync on reconnect
+  // Durable Objects WebSocket carries instant online/offline presence; DB sync throttled >= 60s
   useEffect(() => {
     if (!user) return;
+    let lastDbPresenceSync = 0;
 
-    const markPresence = async (online: boolean) => {
-      const nowIso = new Date().toISOString();
+    const markPresence = async (online: boolean, forceDb = false) => {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
       setUserProfile(prev => (prev ? { ...prev, isOnline: online, lastSeen: nowIso } : prev));
+
+      if (!forceDb && nowMs - lastDbPresenceSync < 60000) return;
+      lastDbPresenceSync = nowMs;
+
       try {
-        await updateDoc(doc(db, 'userProfiles', user.uid), {
-          isOnline: online,
-          lastSeen: nowIso,
-          email: user.email || ''
+        await apiRequest('/api/users/me', {
+          method: 'PATCH',
+          body: JSON.stringify({ isOnline: online })
         });
       } catch {
-        // quiet error when offline
+        // quiet when offline
       }
     };
 
-    // Initial presence sync based on live browser connectivity
-    markPresence(typeof navigator !== 'undefined' ? navigator.onLine : true);
-
-    const interval = setInterval(() => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        markPresence(false);
-        return;
-      }
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
-      markPresence(true);
-    }, 30000);
+    void markPresence(typeof navigator !== 'undefined' ? navigator.onLine : true, true);
 
     const handleOnline = async () => {
       await markPresence(true);
-      try {
-        await hydrateStandaloneFromSupabase(user.uid);
-        await chatStore.syncPendingToSupabase(user.uid);
-        await chatStore.hydrateFromSupabase(user.uid);
-      } catch {
-        // quiet sync error
-      }
+      await Promise.all([
+        hydrateStandaloneFromBackend(user.uid).catch(() => {}),
+        chatStore.hydrateFromBackend(user.uid).catch(() => {})
+      ]);
     };
 
     const handleOffline = () => {
-      markPresence(false);
+      void markPresence(false, true);
     };
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         const onlineNow = typeof navigator !== 'undefined' ? navigator.onLine : true;
-        markPresence(onlineNow);
+        void markPresence(onlineNow);
         if (onlineNow) {
-          hydrateStandaloneFromSupabase(user.uid).catch(() => {});
-          chatStore.hydrateFromSupabase(user.uid).catch(() => {});
+          hydrateStandaloneFromBackend(user.uid).catch(() => {});
+          chatStore.hydrateFromBackend(user.uid).catch(() => {});
         }
       } else if (document.visibilityState === 'hidden') {
-        markPresence(false);
+        void markPresence(false, true);
         sendOfflineBeacon(user.uid);
       }
     };
@@ -432,105 +212,52 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     window.addEventListener('beforeunload', handleUnload);
 
     return () => {
-      clearInterval(interval);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handleUnload);
       window.removeEventListener('beforeunload', handleUnload);
     };
-  }, [user]);
+  }, [user?.uid]);
 
-  // Verify 8-digit Calculator Secret PIN (Client Salted Hash + Supabase + Express Fallback)
   const verifyPin = async (pin: string) => {
     const cleanPin = pin.trim();
-    if (!/^\d{8}$/.test(cleanPin)) {
+    if (!/^\d{8}$/.test(cleanPin) || !user) {
       return { unlocked: false };
     }
 
-    if (!user) {
-      return { unlocked: false };
-    }
-
-    const activeUid = user.uid;
-
-    // 1. Verify against local salted hash credential if stored
-    const localCredRaw = localStorage.getItem(`errorex_pin_cred_${activeUid}`);
-    if (localCredRaw) {
-      try {
-        const cred = JSON.parse(localCredRaw);
-        if (cred?.pinHash && cred?.salt) {
-          const candidateHash = await hashPinClient(cleanPin, cred.salt);
-          if (candidateHash === cred.pinHash) {
-            localStorage.setItem(`errorex_unlocked_${activeUid}`, 'true');
-            setIsUnlocked(true);
-            return { unlocked: true };
-          }
-          return { unlocked: false };
-        }
-      } catch {
-        // continue to cloud/server check
-      }
-    }
-
-    // 2. Verify against Supabase user_credentials (cross-device & Cloudflare Pages)
-    await initSupabaseRuntime();
-    const suCred = await fetchSupabasePinCredential(activeUid);
-    if (suCred && suCred.hasPin && suCred.pinHash && suCred.salt) {
-      localStorage.setItem(`errorex_pin_cred_${activeUid}`, JSON.stringify(suCred));
-      localStorage.setItem(`errorex_pin_set_${activeUid}`, 'true');
-      const candidateHash = await hashPinClient(cleanPin, suCred.salt);
-      if (candidateHash === suCred.pinHash) {
-        localStorage.setItem(`errorex_unlocked_${activeUid}`, 'true');
-        setHasPin(true);
-        setIsUnlocked(true);
-        return { unlocked: true };
-      }
-      return { unlocked: false };
-    }
-
-    // 3. Check Express /api/verify-pin if running on Express server
     try {
-      const idToken = await user.getIdToken();
-      const res = await fetch('/api/verify-pin', {
+      const data = await apiRequest<{
+        unlocked: boolean;
+        cooldown?: boolean;
+        remainingSeconds?: number;
+      }>('/api/pin/verify', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`
-        },
         body: JSON.stringify({ pin: cleanPin })
       });
-      const contentType = res.headers.get('content-type') || '';
 
-      if (res.status === 429 && contentType.includes('application/json')) {
-        const data = await res.json();
-        return { unlocked: false, cooldown: true, remainingSeconds: data.remainingSeconds };
+      if (data.unlocked) {
+        setIsUnlocked(true);
+        localStorage.setItem(`errorex_unlocked_${user.uid}`, 'true');
+        return { unlocked: true };
       }
-
-      if (contentType.includes('application/json')) {
-        const data = await res.json();
-        if (data.unlocked) {
-          setIsUnlocked(true);
-          localStorage.setItem(`errorex_unlocked_${user.uid}`, 'true');
-          return { unlocked: true };
-        }
-        return { unlocked: false };
+      return {
+        unlocked: false,
+        cooldown: data.cooldown,
+        remainingSeconds: data.remainingSeconds
+      };
+    } catch (err: any) {
+      if (err?.status === 429 && err?.data) {
+        return {
+          unlocked: false,
+          cooldown: true,
+          remainingSeconds: err.data.remainingSeconds
+        };
       }
-    } catch {
-      // Ignore if /api/verify-pin unavailable on static hosting
+      return { unlocked: false };
     }
-
-    // 4. Master fallback 12345678 ONLY if no custom PIN credential exists yet
-    if (cleanPin === '12345678') {
-      setIsUnlocked(true);
-      localStorage.setItem(`errorex_unlocked_${user.uid}`, 'true');
-      return { unlocked: true };
-    }
-
-    return { unlocked: false };
   };
 
-  // Setup or Change Calculator 8-Digit PIN (persists to Local + Supabase + Express)
   const setupPin = async (pin: string) => {
     if (!user) return { success: false, error: 'User not signed in' };
     if (!/^\d{8}$/.test(pin)) {
@@ -538,40 +265,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      await initSupabaseRuntime();
-      const salt = generateSaltHex();
-      const pinHash = await hashPinClient(pin, salt);
+      await apiRequest('/api/pin/set', {
+        method: 'POST',
+        body: JSON.stringify({ pin })
+      });
 
-      // 1. Persist locally & clear any pending recovery PIN prompt
-      if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.removeItem(`errorex_force_pin_setup_${user.uid}`);
-      }
-      localStorage.setItem(
-        `errorex_pin_cred_${user.uid}`,
-        JSON.stringify({ pinHash, salt, hasPin: true })
-      );
       localStorage.setItem(`errorex_pin_set_${user.uid}`, 'true');
       localStorage.setItem(`errorex_unlocked_${user.uid}`, 'true');
       localStorage.setItem('errorex_last_uid', user.uid);
-
-      // 2. Persist to Supabase user_credentials
-      await upsertSupabasePinCredential(user.uid, pinHash, salt);
-
-      // 3. Best-effort sync to Express server if available
-      try {
-        const idToken = await user.getIdToken();
-        await fetch('/api/set-pin', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`
-          },
-          body: JSON.stringify({ pin })
-        });
-      } catch {
-        // Static hosting (Cloudflare Pages) uses client hash + Supabase directly
-      }
-
       setHasPin(true);
       setIsUnlocked(true);
       return { success: true };
@@ -589,20 +290,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const logout = async () => {
     chatStore.stopRealtime();
+    stopStandaloneRealtime();
     if (user) {
-      try {
-        await updateDoc(doc(db, 'userProfiles', user.uid), {
-          isOnline: false,
-          lastSeen: new Date().toISOString()
-        });
-      } catch {
-        // ignore
-      }
       localStorage.removeItem(`errorex_unlocked_${user.uid}`);
     }
-    localStorage.removeItem('errorex_session');
-    localStorage.removeItem('errorex_standalone_user');
-    await fbSignOut(auth);
+    await standaloneAuth.signOut();
     setIsUnlocked(false);
     setUser(null);
     setUserProfile(null);
@@ -611,39 +303,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const updateUserProfile = async (updates: Partial<UserProfile>) => {
     if (!user) return;
-    const path = `userProfiles/${user.uid}`;
-    try {
-      const isPermanentRoot = Boolean(
-        userProfile?.isPermanentOwner || isPermanentProtectedEmail(user.email)
-      );
-      const mergedProfile = {
-        ...(userProfile || {}),
-        ...updates,
-        uid: user.uid,
-        email: user.email || '',
-        isPermanentOwner: isPermanentRoot,
-        privacySettings: updates.privacySettings || userProfile?.privacySettings || chatStore.getPrivacySettings(),
-        updatedAt: new Date().toISOString()
-      };
-      await updateDoc(doc(db, 'userProfiles', user.uid), mergedProfile);
-      setUserProfile(prev =>
-        prev
-          ? { ...prev, ...updates, isPermanentOwner: isPermanentRoot }
-          : (mergedProfile as UserProfile)
-      );
-      chatStore.saveUserProfile(mergedProfile);
-      await standaloneAuth.updateProfile(user, {
-        displayName: updates.displayName,
-        photoURL: updates.photoURL
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
-    }
+    const mergedProfile: UserProfile = {
+      ...(userProfile || ({} as UserProfile)),
+      ...updates,
+      uid: user.uid,
+      email: user.email || '',
+      role: userProfile?.role || user.role || 'member',
+      isPermanentOwner: Boolean(userProfile?.isPermanentOwner || userProfile?.role === 'admin'),
+      privacySettings:
+        updates.privacySettings || userProfile?.privacySettings || chatStore.getPrivacySettings(),
+      updatedAt: new Date().toISOString()
+    };
+
+    await syncUserToDirectory(mergedProfile);
+    setUserProfile(prev => (prev ? { ...prev, ...updates } : mergedProfile));
+    chatStore.saveUserProfile(mergedProfile);
+    await standaloneAuth.updateProfile(user, {
+      displayName: updates.displayName,
+      photoURL: updates.photoURL,
+      bio: updates.bio
+    });
   };
 
   const refreshProfile = async () => {
     if (user) {
-      await fetchUserProfile(user);
+      await hydrateUserSession(user);
     }
   };
 
@@ -654,9 +338,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const permanentlyDeleteAccount = async (email: string, password: string) => {
     if (!user) throw new Error('No active account session found.');
-    if (isPermanentProtectedEmail(email) || isPermanentProtectedEmail(user.email)) {
-      throw new Error('This permanent ERROREX account (onicfranchise1434@gmail.com) is protected and cannot be deleted.');
-    }
     const uid = user.uid;
     await standaloneAuth.permanentlyDeleteAccount(user, email, password);
     chatStore.clearUserData(uid);

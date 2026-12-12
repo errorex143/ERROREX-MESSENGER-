@@ -41,7 +41,10 @@ export interface UserProfile {
   username: string;
   displayName: string;
   email?: string;
+  role?: 'admin' | 'member';
   isPermanentOwner?: boolean;
+  isBanned?: boolean;
+  hasPin?: boolean;
   photoURL?: string;
   bio?: string;
   privacySettings?: PrivacySettings;
@@ -97,6 +100,7 @@ export interface Conversation {
   >;
   isGroup: boolean;
   isPersonalGroup?: boolean;
+  groupVisibility?: 'public' | 'private';
   groupName?: string;
   groupDescription?: string;
   groupPhoto?: string;

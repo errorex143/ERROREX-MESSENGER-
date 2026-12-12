@@ -5,22 +5,22 @@ import {
   query,
   where,
   getDocs,
-  updateDoc,
-  doc,
-  deleteDoc,
   onSnapshot,
-  handleFirestoreError,
-  OperationType
-} from '../../lib/firebase';
-import { isSupabaseConfigured, initSupabaseRuntime } from '../../lib/supabase';
+  getCollectionData,
+  hydrateStandaloneFromBackend
+} from '../../lib/standaloneApi';
 import {
-  fetchSupabaseUserProfiles,
   isLegacyTestAccount,
   isUserCurrentlyOnline,
   formatLastSeenStatus
-} from '../../lib/supabaseSync';
-import { getCollectionData, saveCollectionData, hydrateStandaloneFromSupabase } from '../../lib/standaloneApi';
-import { sendFriendRequestOnce, acceptFriendRequestComplete, ensurePermanentOwnerFriendship } from '../../lib/socialActions';
+} from '../../lib/userPresence';
+import { apiFetch } from '../../lib/apiClient';
+import {
+  sendFriendRequestOnce,
+  acceptFriendRequestComplete,
+  ensurePermanentOwnerFriendship,
+  respondToFriendRequest
+} from '../../lib/socialActions';
 import { chatStore } from '../../lib/chatStore';
 import {
   canViewProfilePhoto,
@@ -198,18 +198,6 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
           profileMap.set(ownerProfile.uid, ownerProfile);
         }
 
-        if (profileMap.size < friendIds.length) {
-          await initSupabaseRuntime();
-          if (isSupabaseConfigured) {
-            const suUsers = await fetchSupabaseUserProfiles();
-            suUsers.forEach(u => {
-              if ((friendIdSet.has(u.uid) || isPermanentOwnerAccount(u)) && u.uid !== currentUserId && !profileMap.has(u.uid)) {
-                profileMap.set(u.uid, u);
-              }
-            });
-          }
-        }
-
         // Fallback from accepted friendRequests if directory profile wasn't cached yet
         if (profileMap.size < friendIds.length) {
           const allReqs = getCollectionData<FriendRequest>('friendRequests');
@@ -271,7 +259,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     return () => unsub();
   }, [currentUserId]);
 
-  // Fetch ALL website users from Shared Server Directory + Local Store + Supabase
+  // Fetch ALL website users from Backend Directory + Local Cache
   const loadAllWebsiteMembers = useCallback(async (showSpinner = false) => {
     if (showSpinner) setIsSearching(true);
     try {
@@ -292,9 +280,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
         }
       };
 
-      // 1. Fetch from shared backend /api/users if running on Express server
+      // 1. Fetch from Cloudflare Worker backend /api/users
       try {
-        const res = await fetch('/api/users');
+        const res = await apiFetch('/api/users');
         const contentType = res.headers.get('content-type') || '';
         if (res.ok && contentType.includes('application/json')) {
           const data = await res.json();
@@ -303,26 +291,15 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
           }
         }
       } catch {
-        // quiet on static hosting (Cloudflare Pages)
+        // quiet on transient offline error
       }
 
-      // 2. Fetch from local userProfiles collection
+      // 2. Fetch from local hydrated userProfiles collection
       try {
         const snap = await getDocs(collection(db, 'userProfiles'));
         snap.forEach(d => addProfile(d.data() as UserProfile));
       } catch (e) {
         console.warn('Local userProfiles fetch notice:', e);
-      }
-
-      // 3. Fetch from Supabase user_profiles (primary global directory on Cloudflare Pages & all devices)
-      await initSupabaseRuntime();
-      if (isSupabaseConfigured) {
-        try {
-          const suUsers = await fetchSupabaseUserProfiles();
-          suUsers.forEach(addProfile);
-        } catch (e) {
-          console.warn('Supabase user_profiles fetch notice:', e);
-        }
       }
 
       const sorted = Array.from(mergedMap.values()).sort((a, b) => {
@@ -351,9 +328,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     }
   }, [currentUserId]);
 
-  // Automatically load all website users & hydrate from Supabase when FriendsView opens or userProfiles changes
+  // Automatically load all website users & hydrate from backend when FriendsView opens or userProfiles changes
   useEffect(() => {
-    hydrateStandaloneFromSupabase(currentUserId).then(() => loadAllWebsiteMembers(false));
+    hydrateStandaloneFromBackend(currentUserId).then(() => loadAllWebsiteMembers(false));
     loadAllWebsiteMembers(true);
     const unsub = onSnapshot(collection(db, 'userProfiles'), () => {
       loadAllWebsiteMembers(false);
@@ -361,9 +338,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     return () => unsub();
   }, [currentUserId, loadAllWebsiteMembers]);
 
-  // Refresh from Supabase whenever switching between Friends, Requests, and Find Members
+  // Refresh from backend whenever switching between Friends, Requests, and Find Members
   useEffect(() => {
-    hydrateStandaloneFromSupabase(currentUserId).then(() => loadAllWebsiteMembers(false));
+    hydrateStandaloneFromBackend(currentUserId).then(() => loadAllWebsiteMembers(false));
   }, [activeSubTab, currentUserId, loadAllWebsiteMembers]);
 
   // Live filtered members list (shows ALL members when search is empty)
@@ -377,11 +354,11 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     );
   }, [allMembers, searchQuery]);
 
-  // Search form submit refreshes directory from Supabase & Server
+  // Search form submit refreshes directory from Server
   const handleSearchUsers = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionNotice(null);
-    await hydrateStandaloneFromSupabase(currentUserId);
+    await hydrateStandaloneFromBackend(currentUserId, true);
     await loadAllWebsiteMembers(true);
   };
 
@@ -415,8 +392,8 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
       } else {
         setActionNotice(`Friend request sent to ${targetUser.displayName}!`);
       }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'friendRequests');
+    } catch (err: any) {
+      setActionNotice(err?.message || 'Unable to send friend request.');
     } finally {
       setBusyActionIds(prev => ({ ...prev, [targetUser.uid]: false }));
     }
@@ -430,8 +407,8 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
       const matchedMember = allMembers.find(m => m.uid === req.senderId);
       await acceptFriendRequestComplete(req, currentUserId, matchedMember);
       setActionNotice(`You are now friends with ${req.senderName}! Ready to chat.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `friendRequests/${req.id}`);
+    } catch (err: any) {
+      setActionNotice(err?.message || 'Unable to accept friend request.');
     } finally {
       setBusyActionIds(prev => ({ ...prev, [req.id]: false }));
     }
@@ -442,17 +419,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     if (busyActionIds[req.id]) return;
     setBusyActionIds(prev => ({ ...prev, [req.id]: true }));
     try {
-      const allReqs = getCollectionData<FriendRequest & { updatedAt?: string }>('friendRequests');
-      const nowIso = new Date().toISOString();
-      saveCollectionData(
-        'friendRequests',
-        allReqs.map(r => (r.id === req.id ? { ...r, status: 'rejected' as const, updatedAt: nowIso } : r))
-      );
-      await updateDoc(doc(db, 'friendRequests', req.id), {
-        status: 'rejected'
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `friendRequests/${req.id}`);
+      await respondToFriendRequest(req.id, 'reject');
+    } catch (err: any) {
+      setActionNotice(err?.message || 'Unable to reject friend request.');
     } finally {
       setBusyActionIds(prev => ({ ...prev, [req.id]: false }));
     }
@@ -461,9 +430,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
   // Cancel Outgoing Request
   const handleCancelRequest = async (reqId: string) => {
     try {
-      await deleteDoc(doc(db, 'friendRequests', reqId));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `friendRequests/${reqId}`);
+      await respondToFriendRequest(reqId, 'cancel');
+    } catch (err: any) {
+      setActionNotice(err?.message || 'Unable to cancel friend request.');
     }
   };
 
@@ -682,7 +651,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               onClick={async () => {
                 setIsSearching(true);
                 try {
-                  await hydrateStandaloneFromSupabase(currentUserId);
+                  await hydrateStandaloneFromBackend(currentUserId, true);
                   await loadAllWebsiteMembers(false);
                 } finally {
                   setIsSearching(false);

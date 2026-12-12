@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ChatMessage, Conversation, FriendRequest, Friendship, PrivacySettings, ThemeName, ColorMode, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
-import { db, collection, onSnapshot } from '../../lib/firebase';
-import { getCollectionData } from '../../lib/standaloneApi';
+import { db, collection, onSnapshot, getCollectionData } from '../../lib/standaloneApi';
 import { sendFriendRequestOnce, acceptFriendRequestComplete } from '../../lib/socialActions';
-import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/supabaseSync';
+import { isUserCurrentlyOnline, formatLastSeenStatus } from '../../lib/userPresence';
+import { uploadMediaFile, uploadDataUrlAsMedia } from '../../lib/apiClient';
 import {
   canViewProfilePhoto,
   canViewBio,
@@ -50,6 +50,7 @@ import {
   Pause,
   Image as ImageIcon,
   Lock,
+  Globe,
   ArrowLeft,
   ShieldCheck,
   Volume2,
@@ -428,10 +429,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const [groupEditName, setGroupEditName] = useState('');
   const [groupEditDesc, setGroupEditDesc] = useState('');
   const [groupEditPhoto, setGroupEditPhoto] = useState('');
+  const [groupEditVisibility, setGroupEditVisibility] = useState<'public' | 'private'>('private');
   const [groupEditMemberIds, setGroupEditMemberIds] = useState<string[]>([]);
   const [groupFriendSearch, setGroupFriendSearch] = useState('');
   const [groupDeleteConfirm, setGroupDeleteConfirm] = useState(false);
   const [groupCropSrc, setGroupCropSrc] = useState<string | null>(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [hasMoreOlderMessages, setHasMoreOlderMessages] = useState(true);
   const groupPhotoInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -449,6 +453,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setIsBulkDeleteModalOpen(false);
     setIsGroupEditing(false);
     setGroupDeleteConfirm(false);
+    setHasMoreOlderMessages(true);
+    setLoadingOlderMessages(false);
   }, [conversation.id]);
 
   useEffect(() => {
@@ -650,6 +656,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const isSelfChat = chatStore.isSelfConversation(conversation, currentUserId);
   const isPersonalGroup = chatStore.isPersonalGroup(conversation, currentUserId);
+  const isPublicGroup = Boolean(conversation.isGroup && conversation.groupVisibility === 'public');
   const isSoloGroup = Boolean(conversation.isGroup && conversation.participants.length <= 1);
   const isGroupAdmin = Boolean(
     conversation.isGroup &&
@@ -800,9 +807,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     ? userProfile?.bio || storedProfile.bio || 'Personal Space · Message Yourself'
     : conversation.isGroup
     ? conversation.groupDescription ||
-      (isPersonalGroup
+      (isPublicGroup
+        ? 'Public Group · Open for anyone on ERROREX to join'
+        : isPersonalGroup
         ? 'Private Personal Group · Save notes, media & invite friends anytime'
-        : 'Encrypted Group Circle · Sovereign Multi-Member Chat')
+        : 'Private Group Circle · Only added members can participate')
     : liveProfile?.bio ||
       otherDetail?.bio ||
       contactItem?.bio ||
@@ -846,6 +855,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setGroupEditName(conversation.groupName || 'Group Conversation');
     setGroupEditDesc(conversation.groupDescription || '');
     setGroupEditPhoto(conversation.groupPhoto || '');
+    setGroupEditVisibility(conversation.groupVisibility === 'public' ? 'public' : 'private');
     setGroupEditMemberIds(conversation.participants.filter(p => p !== currentUserId));
     setGroupFriendSearch('');
     setGroupDeleteConfirm(false);
@@ -946,13 +956,19 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     });
 
     const trimmedName = groupEditName.trim();
+    const prevVisibility = conversation.groupVisibility === 'public' ? 'public' : 'private';
+    const visibilityChanged = groupEditVisibility !== prevVisibility;
     const nameChanged = trimmedName !== (conversation.groupName || '');
     const photoChanged = groupEditPhoto !== (conversation.groupPhoto || '');
     const membersChanged =
       nextParticipants.length !== conversation.participants.length ||
       nextParticipants.some(p => !conversation.participants.includes(p));
 
-    const systemNote = nameChanged
+    const systemNote = visibilityChanged
+      ? `${actorName} set group privacy to ${
+          groupEditVisibility === 'public' ? 'Public (Anyone can join)' : 'Private (Added members only)'
+        }`
+      : nameChanged
       ? `${actorName} changed group name to "${trimmedName}"`
       : photoChanged
       ? `${actorName} updated the group DP`
@@ -964,7 +980,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       groupName: trimmedName,
       groupDescription: groupEditDesc.trim(),
       groupPhoto: groupEditPhoto,
-      isPersonalGroup: conversation.isPersonalGroup || nextParticipants.length <= 1,
+      groupVisibility: groupEditVisibility,
+      isPersonalGroup: groupEditVisibility === 'private' && nextParticipants.length <= 1,
       participants: nextParticipants,
       participantDetails: nextDetails,
       systemNote,
@@ -1072,29 +1089,34 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         }
       };
 
-      mediaRecorder.onstop = () => {
+      mediaRecorder.onstop = async () => {
         const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
         const finalDur = Math.max(1, recordingSecondsRef.current);
         const sendAsOnce = isOneTimeVoiceRef.current;
         const voiceLabel = `${sendAsOnce ? '[ONCE_VOICE] ' : ''}🎤 Voice Memo (0:${finalDur < 10 ? `0${finalDur}` : finalDur})`;
-        const reader = new FileReader();
-        reader.readAsDataURL(audioBlob);
-        reader.onloadend = () => {
-          const base64Audio = reader.result as string;
+        stream.getTracks().forEach(t => t.stop());
+
+        try {
+          const voiceFile = new File([audioBlob], `voice_${Date.now()}.webm`, {
+            type: audioBlob.type || 'audio/webm'
+          });
+          const uploaded = await uploadMediaFile(voiceFile, 'chat', conversation.id);
           chatStore.sendMessage(
             conversation.id,
             currentUserId,
             currentUserName || 'User',
             voiceLabel,
-            base64Audio,
+            uploaded.url,
             'audio',
             undefined,
             finalDur
           );
+        } catch (uploadErr) {
+          console.error('Voice upload failed:', uploadErr);
+        } finally {
           setIsOneTimeVoice(false);
           isOneTimeVoiceRef.current = false;
-        };
-        stream.getTracks().forEach(t => t.stop());
+        }
       };
 
       mediaRecorder.start();
@@ -1160,27 +1182,28 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   };
 
   // File Upload (Image / Video / Attachment)
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (conversation.isBlocked || !isAcceptedFriend) return;
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     const isImage = file.type.startsWith('image/');
     const isVideo = file.type.startsWith('video/');
 
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onloadend = () => {
-      const base64Media = reader.result as string;
+    try {
+      const uploaded = await uploadMediaFile(file, 'chat', conversation.id);
       chatStore.sendMessage(
         conversation.id,
         currentUserId,
         currentUserName || 'User',
         file.name,
-        base64Media,
+        uploaded.url,
         isImage ? 'image' : isVideo ? 'video' : 'file'
       );
-    };
+    } catch (uploadErr) {
+      console.error('Media upload failed:', uploadErr);
+    }
   };
 
   // Reactions
@@ -1301,13 +1324,18 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 {chatTitle}
               </h2>
               {isSelfChat && (
-                <span className="px-1.5 py-[1px] rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[8.5px] font-bold text-[var(--accent-primary)] uppercase tracking-wider shrink-0">
-                  You
+                <span className="text-[9px] font-bold text-[var(--accent-primary)] uppercase tracking-wider shrink-0">
+                  · You
                 </span>
               )}
-              {isPersonalGroup && (
-                <span className="px-1.5 py-[1px] rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[8.5px] font-bold text-[var(--accent-primary)] uppercase tracking-wider shrink-0">
-                  Personal
+              {conversation.isGroup && (
+                <span
+                  className={`flex items-center gap-0.5 text-[9.5px] font-semibold shrink-0 ${
+                    isPublicGroup ? 'text-emerald-400' : 'text-[var(--accent-primary)]'
+                  }`}
+                >
+                  {isPublicGroup ? <Globe className="w-2.5 h-2.5" /> : <Lock className="w-2.5 h-2.5" />}
+                  <span>{isPublicGroup ? 'Public' : isPersonalGroup ? 'Personal' : 'Private'}</span>
                 </span>
               )}
               {isTargetPermanentOwner && <OwnerBadge compact />}
@@ -1481,7 +1509,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                     className="w-full px-3.5 py-2.5 text-xs flex items-center gap-2.5 hover:bg-[var(--accent-surface)] hover:text-[var(--accent-primary)] text-left transition-colors cursor-pointer font-semibold"
                   >
                     <Edit2 className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />
-                    <span>Edit Group Name &amp; DP</span>
+                    <span>Group Settings &amp; Privacy</span>
                   </button>
                 )}
 
@@ -1606,6 +1634,27 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
               <span>Messages and voice memos are end-to-end encrypted. No one outside of this chat can read or listen to them.</span>
             </p>
           </div>
+
+          {hasMoreOlderMessages && messages.length >= 40 && (
+            <div className="flex justify-center py-1">
+              <button
+                type="button"
+                disabled={loadingOlderMessages}
+                onClick={async () => {
+                  setLoadingOlderMessages(true);
+                  try {
+                    const loadedCount = await chatStore.loadOlderMessages(conversation.id, currentUserId);
+                    if (loadedCount === 0) setHasMoreOlderMessages(false);
+                  } finally {
+                    setLoadingOlderMessages(false);
+                  }
+                }}
+                className="px-3 py-1 rounded-full bg-[var(--bg-card)]/90 border border-[var(--accent-border)] hover:border-[var(--accent-primary)] text-[10.5px] font-semibold text-[var(--accent-primary)] cursor-pointer disabled:opacity-50"
+              >
+                {loadingOlderMessages ? 'Loading history...' : 'Load earlier messages'}
+              </button>
+            </div>
+          )}
 
         {messages
           .filter(msg => !msg.deletedFor?.includes(currentUserId))
@@ -2449,6 +2498,49 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   />
                 </div>
 
+                {/* Group Access Setting: Private vs Public */}
+                <div className="p-2.5 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[var(--text-main)]">
+                      Group Access Setting
+                    </span>
+                    <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                      {groupEditVisibility === 'public' ? 'Anyone can join' : 'Only added members'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--bg-sidebar)] border border-[var(--accent-border)]">
+                    <button
+                      type="button"
+                      onClick={() => setGroupEditVisibility('private')}
+                      className={`min-h-[36px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        groupEditVisibility === 'private'
+                          ? 'bg-[var(--accent-surface)] border border-[var(--accent-primary)] text-[var(--accent-primary)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                      }`}
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Private (Personal)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGroupEditVisibility('public')}
+                      className={`min-h-[36px] py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        groupEditVisibility === 'public'
+                          ? 'bg-emerald-500/15 border border-emerald-500 text-emerald-400'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                      }`}
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      <span>Public</span>
+                    </button>
+                  </div>
+                  <p className="text-[10.5px] text-[var(--text-muted)] leading-snug">
+                    {groupEditVisibility === 'public'
+                      ? 'Public: Visible in Public Groups — anyone on ERROREX can join.'
+                      : 'Private: Invite only — only members added by admins can join.'}
+                  </p>
+                </div>
+
                 {/* Add / Remove Members */}
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
@@ -2630,19 +2722,21 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   <div className="flex items-center justify-center gap-1.5 flex-wrap">
                     <h2 className="text-base font-bold text-[var(--text-main)]">{chatTitle}</h2>
                     {isSelfChat && (
-                      <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold text-[var(--accent-primary)] uppercase">
-                        You
-                      </span>
-                    )}
-                    {isPersonalGroup && (
-                      <span className="px-1.5 py-0.5 rounded-md bg-[var(--accent-surface)] border border-[var(--accent-primary)]/40 text-[9px] font-bold text-[var(--accent-primary)] uppercase">
-                        Personal Group
+                      <span className="text-[10px] font-bold text-[var(--accent-primary)] uppercase">
+                        · You
                       </span>
                     )}
                     {isTargetPermanentOwner && <OwnerBadge showPermanent />}
                   </div>
-                  <p className="text-xs font-mono text-[var(--accent-primary)] font-semibold">
-                    {conversation.isGroup ? chatUsername : `@${chatUsername}`}
+                  <p className="text-xs font-mono text-[var(--accent-primary)] font-semibold flex items-center justify-center gap-1.5">
+                    {conversation.isGroup && (
+                      <span className={`inline-flex items-center gap-1 ${isPublicGroup ? 'text-emerald-400' : 'text-[var(--accent-primary)]'}`}>
+                        {isPublicGroup ? <Globe className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+                        <span>{isPublicGroup ? 'Public Group' : isPersonalGroup ? 'Personal Group' : 'Private Group'}</span>
+                        <span aria-hidden="true">·</span>
+                      </span>
+                    )}
+                    <span>{conversation.isGroup ? chatUsername : `@${chatUsername}`}</span>
                   </p>
                   {!conversation.isGroup && allowOnline && (
                     <p className="text-[11px] font-mono flex items-center justify-center gap-1.5 text-[var(--text-muted)]">
@@ -2654,7 +2748,39 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   )}
                 </div>
 
-                {/* Bio / About status */}
+                {/* Group Privacy Summary + Bio / About status */}
+                {conversation.isGroup && (
+                  <div className="w-full p-3 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-left flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-[10px] uppercase font-bold text-[var(--text-muted)] tracking-wider block">
+                        Group Privacy
+                      </span>
+                      <p className="text-xs font-semibold text-[var(--text-main)] flex items-center gap-1.5 mt-0.5">
+                        {isPublicGroup ? (
+                          <>
+                            <Globe className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            <span>Public — Anyone on ERROREX can join</span>
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+                            <span>Private — Only added members</span>
+                          </>
+                        )}
+                      </p>
+                    </div>
+                    {isGroupAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => openGroupInfoModal(true)}
+                        className="text-[10.5px] font-bold text-[var(--accent-primary)] hover:underline shrink-0 cursor-pointer"
+                      >
+                        Change
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="w-full p-3 rounded-2xl bg-[var(--bg-card)] border border-[var(--accent-border)] text-left space-y-1">
                   <span className="text-[10px] uppercase font-bold text-[var(--text-muted)] tracking-wider">
                     {conversation.isGroup ? 'Group Description' : 'About / Bio'}
@@ -2753,7 +2879,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                         className="flex-1 min-h-[42px] py-2 px-3 rounded-xl gold-button-accent text-xs font-bold text-black flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <Edit2 className="w-3.5 h-3.5" />
-                        <span>Edit Name, DP &amp; Members</span>
+                        <span>Group Settings &amp; Privacy</span>
                       </button>
                     )}
 
@@ -3827,13 +3953,18 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       <AvatarPreviewModal target={dpPreviewTarget} onClose={() => setDpPreviewTarget(null)} />
       <AvatarCropModal
         imageSrc={cropSourceUrl}
-        onConfirm={cropped => {
-          setMyPhotoURL(cropped);
+        onConfirm={async cropped => {
           setCropSourceUrl(null);
-          chatStore.saveUserProfile({ photoURL: cropped });
-          void updateUserProfile({ photoURL: cropped }).catch(() => {});
-          setProfileSavedNotice(true);
-          setTimeout(() => setProfileSavedNotice(false), 3000);
+          try {
+            const uploadedUrl = await uploadDataUrlAsMedia(cropped, 'avatar.jpg', 'avatar');
+            setMyPhotoURL(uploadedUrl);
+            chatStore.saveUserProfile({ photoURL: uploadedUrl });
+            await updateUserProfile({ photoURL: uploadedUrl });
+            setProfileSavedNotice(true);
+            setTimeout(() => setProfileSavedNotice(false), 3000);
+          } catch {
+            // keep existing photo on upload error
+          }
         }}
         onCancel={() => setCropSourceUrl(null)}
       />
@@ -3928,9 +4059,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         confirmLabel="Apply Group DP"
         outputWidth={360}
         outputHeight={360}
-        onConfirm={cropped => {
-          setGroupEditPhoto(cropped);
+        onConfirm={async cropped => {
           setGroupCropSrc(null);
+          try {
+            const uploadedUrl = await uploadDataUrlAsMedia(cropped, 'group_dp.jpg', 'group', conversation.id);
+            setGroupEditPhoto(uploadedUrl);
+          } catch {
+            // keep existing group DP on upload error
+          }
         }}
         onCancel={() => setGroupCropSrc(null)}
       />

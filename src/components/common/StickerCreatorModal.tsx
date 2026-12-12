@@ -24,6 +24,7 @@ import {
   UserCreatedSticker,
   saveUserCreatedSticker
 } from '../../lib/customStickerStore';
+import { uploadDataUrlAsMedia, uploadMediaFile } from '../../lib/apiClient';
 import {
   getStickerBorderClass,
   getStickerFontFamily,
@@ -108,6 +109,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
 
   const [mediaKind, setMediaKind] = useState<'image' | 'video' | null>(null);
   const [mediaSrc, setMediaSrc] = useState<string | null>(null);
+  const [videoFile, setVideoFile] = useState<File | null>(null);
   const [imgEl, setImgEl] = useState<HTMLImageElement | null>(null);
 
   const [zoom, setZoom] = useState(1);
@@ -144,6 +146,7 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
       setControlTab('crop');
       setMediaKind(null);
       setMediaSrc(null);
+      setVideoFile(null);
       setImgEl(null);
       setZoom(1);
       setRotation(0);
@@ -225,7 +228,8 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
       if (isVideo) {
         setSourceMode('video');
         setMediaKind('video');
-        setMediaSrc(dataUrl);
+        setVideoFile(file);
+        setMediaSrc(URL.createObjectURL(file));
         setImgEl(null);
       } else {
         const img = new Image();
@@ -501,9 +505,14 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
         captionY < 35 ? 'top' : captionY > 65 ? 'bottom' : 'center';
 
       if (sourceMode === 'video' && mediaSrc) {
+        let finalVideoUrl = mediaSrc;
+        if (videoFile) {
+          const uploaded = await uploadMediaFile(videoFile, 'sticker');
+          finalVideoUrl = uploaded.url;
+        }
         const saved = await saveUserCreatedSticker({
           kind: 'video',
-          mediaUrl: mediaSrc,
+          mediaUrl: finalVideoUrl,
           shape,
           borderStyle,
           caption: caption.trim() || undefined,
@@ -522,10 +531,11 @@ export const StickerCreatorModal: React.FC<StickerCreatorModalProps> = ({
 
       const bakedPng = renderBakedStickerPng();
       if (!bakedPng) throw new Error('Could not process sticker canvas.');
+      const uploadedStickerUrl = await uploadDataUrlAsMedia(bakedPng, `sticker_${Date.now()}.png`, 'sticker');
 
       const saved = await saveUserCreatedSticker({
         kind: 'image',
-        mediaUrl: bakedPng,
+        mediaUrl: uploadedStickerUrl,
         shape,
         borderStyle,
         caption: caption.trim() || undefined,

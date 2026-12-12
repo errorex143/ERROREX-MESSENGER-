@@ -125,7 +125,7 @@ export const Calculator: React.FC<CalculatorProps> = ({ onOpenAuth }) => {
   const handleEquals = useCallback(async () => {
     const rawNumberStr = displayValue.trim();
 
-    // Check if the current display is an exact 8-digit sequence (e.g., '12345678' or leading zeros '00123456')
+    // Check if the current display is an exact 8-digit sequence (e.g., '00421985' or leading zeros '00123456')
     const is8DigitCandidate = /^\d{8}$/.test(rawNumberStr);
 
     if (is8DigitCandidate) {

@@ -17,7 +17,6 @@ import {
   dispatchSystemNotification,
   getNotificationPrefs
 } from './lib/notifications';
-import { getSupabaseCredentials } from './lib/supabase';
 import { getCollectionData } from './lib/standaloneApi';
 import { UserProfile } from './types';
 
@@ -55,12 +54,9 @@ function MainApp() {
   // Register Web Push & sync SW IndexedDB config whenever user session is active
   useEffect(() => {
     if (!user?.uid) return;
-    const creds = getSupabaseCredentials();
     const prefs = getNotificationPrefs();
     syncServiceWorkerState({
       uid: user.uid,
-      supabaseUrl: creds.url,
-      supabaseAnonKey: creds.anonKey,
       vibrateEnabled: prefs.vibrateEnabled,
       stealthCalculatorMode: prefs.stealthCalculatorMode
     }).catch(() => {});

@@ -1,6 +1,7 @@
 import { Conversation, ChatMessage, ContactItem, PrivacySettings, UserProfile } from '../types';
-import { supabase, isSupabaseConfigured, initSupabaseRuntime, getSupabaseCredentials } from './supabase';
-import { triggerPushNotificationForUsers, syncServiceWorkerState } from './notifications';
+import { apiRequest } from './apiClient';
+import { connectRealtime, sendRealtimeTyping, subscribeRealtime } from './realtimeClient';
+import { syncServiceWorkerState } from './notifications';
 import { isPermanentOwnerAccount } from './privacyUtils';
 import {
   generateUUID,
@@ -10,23 +11,20 @@ import {
   getPersonalGroupId,
   isLegacyTestAccount,
   isUserCurrentlyOnline,
-  upsertSupabaseConversation,
-  fetchSupabaseConversations,
-  fetchSupabaseConversationsResult,
-  fetchSupabaseConversationById,
-  deleteSupabaseConversation,
-  upsertSupabaseMessage,
-  fetchSupabaseMessages
-} from './supabaseSync';
+  sanitizeParticipantDetails,
+  sanitizeSlimUrl
+} from './userPresence';
 
 const CONVERSATIONS_STORAGE_KEY = 'errorex_conversations_v5';
+const PUBLIC_GROUPS_STORAGE_KEY = 'errorex_public_groups_v1';
 const MESSAGES_STORAGE_KEY_PREFIX = 'errorex_messages_v5_';
 const CONTACTS_STORAGE_KEY = 'errorex_contacts_v5';
 const PRIVACY_STORAGE_KEY = 'errorex_privacy_v5';
 const PROFILE_STORAGE_KEY = 'errorex_profile_v5';
 const LOCAL_READ_AT_STORAGE_KEY = 'errorex_local_read_at_v5';
+const INITIAL_MSG_BATCH_LIMIT = 40;
+const INITIAL_CONV_HYDRATE_LIMIT = 15;
 
-// Purge legacy mock data / test users on startup for a 100% fresh app
 try {
   const legacyKeys = [
     'errorex_conversations_v4',
@@ -148,9 +146,8 @@ export interface TypingUserInfo {
 
 const typingStateMap = new Map<string, Map<string, TypingUserInfo>>();
 const typingListeners = new Set<() => void>();
-let typingSupabaseChannel: any = null;
 let typingBroadcastChannel: BroadcastChannel | null = null;
-let typingPruneTimer: any = null;
+let typingPruneTimer: ReturnType<typeof setInterval> | null = null;
 const TYPING_STORAGE_EVT_KEY = 'errorex_typing_evt_v1';
 
 function notifyTypingListeners() {
@@ -244,13 +241,28 @@ if (typeof window !== 'undefined') {
   });
 }
 
-let chatRealtimeChannel: any = null;
+let chatRealtimeUnsub: (() => void) | null = null;
 let chatRealtimeUid: string | null = null;
-let chatPollTimer: any = null;
-let lastBackgroundPollMs = 0;
+let chatPollTimer: ReturnType<typeof setInterval> | null = null;
+let lastPullMs = 0;
+let lastPublicGroupsPullMs = 0;
+let lastWakeSyncMs = 0;
 let activeHydratePromise: Promise<void> | null = null;
 const initialHydrationDoneUids = new Set<string>();
 let cleanupWakeListeners: (() => void) | null = null;
+const convCreationChains = new Map<string, Promise<any>>();
+
+function enqueueConversationOp<T>(conversationId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = convCreationChains.get(conversationId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  convCreationChains.set(conversationId, next);
+  next.finally(() => {
+    if (convCreationChains.get(conversationId) === next) {
+      convCreationChains.delete(conversationId);
+    }
+  });
+  return next;
+}
 
 function getLocalReadAtMap(): Record<string, string> {
   try {
@@ -334,17 +346,7 @@ export const chatStore = {
       ts: Date.now()
     };
 
-    if (typingSupabaseChannel) {
-      try {
-        typingSupabaseChannel.send({
-          type: 'broadcast',
-          event: 'typing',
-          payload
-        });
-      } catch {
-        // quiet
-      }
-    }
+    sendRealtimeTyping(conversationId, isTyping, senderId, senderName);
 
     if (typingBroadcastChannel) {
       try {
@@ -364,22 +366,10 @@ export const chatStore = {
   },
 
   stopRealtime() {
-    if (chatRealtimeChannel && supabase) {
-      try {
-        supabase.removeChannel(chatRealtimeChannel);
-      } catch {
-        // ignore
-      }
+    if (chatRealtimeUnsub) {
+      chatRealtimeUnsub();
+      chatRealtimeUnsub = null;
     }
-    if (typingSupabaseChannel && supabase) {
-      try {
-        supabase.removeChannel(typingSupabaseChannel);
-      } catch {
-        // ignore
-      }
-    }
-    chatRealtimeChannel = null;
-    typingSupabaseChannel = null;
     chatRealtimeUid = null;
     if (chatPollTimer) {
       clearInterval(chatPollTimer);
@@ -401,9 +391,7 @@ export const chatStore = {
     const msgMap = new Map<string, ChatMessage>();
     localMsgs.forEach(m => msgMap.set(m.id, m));
 
-    const toMarkDelivered: ChatMessage[] = [];
     const newlyArrived: ChatMessage[] = [];
-    const browserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
     const readAtIso = getLocalReadAtMap()[conversationId];
     const readAtMs = readAtIso ? new Date(readAtIso).getTime() : 0;
 
@@ -428,7 +416,6 @@ export const chatStore = {
           }
         : rm;
 
-      // Once a recipient has consumed/started a 1x voice message, never re-hydrate playable audio URL
       if (
         currentUid &&
         mergedMsg.senderId !== currentUid &&
@@ -439,19 +426,6 @@ export const chatStore = {
         mergedMsg.mediaUrl = undefined;
       }
 
-      // If this client is the recipient and online, upgrade 'sent' -> 'delivered' so sender gets double grey ticks
-      if (
-        currentUid &&
-        browserOnline &&
-        mergedMsg.senderId !== currentUid &&
-        mergedMsg.senderId !== 'system' &&
-        mergedMsg.deliveryStatus === 'sent'
-      ) {
-        mergedMsg.deliveryStatus = 'delivered';
-        toMarkDelivered.push(mergedMsg);
-      }
-
-      // Detect brand-new incoming message from another user (including ones received while offline/closed)
       if (
         !prev &&
         currentUid &&
@@ -488,7 +462,6 @@ export const chatStore = {
     );
     this.saveMessages(conversationId, sorted);
 
-    // Update parent conversation summary & unread count for currentUid
     let parentConv: Conversation | undefined;
     if (sorted.length > 0 && currentUid) {
       const last = sorted[sorted.length - 1];
@@ -506,6 +479,8 @@ export const chatStore = {
             ? last.text
             : last.mediaType === 'image'
             ? '📷 Photo'
+            : last.mediaType === 'video'
+            ? '🎥 Video'
             : last.mediaType === 'audio'
             ? '🎤 Voice Memo'
             : last.text;
@@ -526,12 +501,6 @@ export const chatStore = {
         emitIncomingMessage({ message: msg, conversation: parentConv });
       });
     }
-
-    if (toMarkDelivered.length > 0) {
-      toMarkDelivered.forEach(m => {
-        upsertSupabaseMessage(m).catch(() => {});
-      });
-    }
   },
 
   mergeRemoteConversations(remoteConvs: Conversation[], currentUid: string, reconcileRemoved = false) {
@@ -547,10 +516,8 @@ export const chatStore = {
           c.updatedAt ? new Date(c.updatedAt).getTime() : 0,
           c.createdAt ? new Date(c.createdAt).getTime() : 0
         );
-        const isFreshOptimistic = !Number.isNaN(lastTouchMs) && nowMs - lastTouchMs < 25000;
+        const isFreshOptimistic = !Number.isNaN(lastTouchMs) && nowMs - lastTouchMs < 15000;
 
-        // If Supabase fetch succeeded and this cloud-synced group is no longer in user's remote conversations
-        // (e.g. deleted remotely or user was removed from group), prune stale local cache unless freshly created.
         if (c.isGroup && isRemoteSyncedType && !remoteIdSet.has(c.id) && !isFreshOptimistic) {
           return;
         }
@@ -565,10 +532,12 @@ export const chatStore = {
       const localReadAtMs = localReadAtIso ? new Date(localReadAtIso).getTime() : 0;
       const lastMsgMs = rc.lastMessageAt ? new Date(rc.lastMessageAt).getTime() : 0;
 
-      const computedUnread = prev?.isBlocked
+      const computedUnread = rc.isBlocked ?? prev?.isBlocked
         ? 0
         : localMsgs.length > 0
         ? computeUnreadCountForUser(localMsgs, currentUid, rc.id)
+        : rc.unreadCount !== undefined
+        ? rc.unreadCount
         : rc.lastMessageSenderId &&
           rc.lastMessageSenderId !== currentUid &&
           rc.lastMessageSenderId !== 'system' &&
@@ -579,11 +548,10 @@ export const chatStore = {
       convMap.set(rc.id, {
         ...(prev || {}),
         ...rc,
-        // Preserve per-device user preferences
-        isPinned: prev?.isPinned ?? rc.isPinned,
-        isMuted: prev?.isMuted ?? rc.isMuted,
-        isArchived: prev?.isArchived ?? rc.isArchived,
-        isBlocked: prev?.isBlocked ?? rc.isBlocked,
+        isPinned: rc.isPinned ?? prev?.isPinned,
+        isMuted: rc.isMuted ?? prev?.isMuted,
+        isArchived: rc.isArchived ?? prev?.isArchived,
+        isBlocked: rc.isBlocked ?? prev?.isBlocked,
         unreadCount: computedUnread
       });
     });
@@ -591,31 +559,63 @@ export const chatStore = {
     this.saveConversations(Array.from(convMap.values()));
   },
 
-  async pullRemoteChats(uid: string) {
-    if (!isSupabaseConfigured || !supabase || !uid) return;
+  async loadOlderMessages(conversationId: string, uid: string): Promise<number> {
+    if (!conversationId) return 0;
+    const localMsgs = this.getMessages(conversationId);
+    const oldestIso = localMsgs[0]?.createdAt || new Date().toISOString();
+
+    try {
+      const res = await apiRequest<{ messages: ChatMessage[] }>(
+        `/api/conversations/${encodeURIComponent(conversationId)}/messages?before=${encodeURIComponent(
+          oldestIso
+        )}&limit=${INITIAL_MSG_BATCH_LIMIT}`
+      );
+      const msgs = Array.isArray(res?.messages) ? res.messages : [];
+      if (msgs.length === 0) return 0;
+      this.mergeRemoteMessages(conversationId, msgs, uid, true);
+      return msgs.length;
+    } catch {
+      return 0;
+    }
+  },
+
+  async pullRemoteChats(uid: string, force = false) {
+    if (!uid) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastPullMs < 10000) {
+      return activeHydratePromise || Promise.resolve();
+    }
     if (activeHydratePromise) return activeHydratePromise;
 
+    lastPullMs = nowMs;
     const isInitialHydration = !initialHydrationDoneUids.has(uid);
 
     activeHydratePromise = (async () => {
       try {
-        const res = await fetchSupabaseConversationsResult(uid);
-        if (res.ok) {
-          this.mergeRemoteConversations(res.data, uid, true);
-
-          if (res.data.length > 0) {
-            await Promise.all(
-              res.data.map(async rc => {
-                const remoteMsgs = await fetchSupabaseMessages(rc.id);
-                if (remoteMsgs.length > 0) {
-                  this.mergeRemoteMessages(rc.id, remoteMsgs, uid, isInitialHydration);
+        const res = await apiRequest<{ conversations: Conversation[] }>('/api/conversations');
+        if (res && Array.isArray(res.conversations)) {
+          this.mergeRemoteConversations(res.conversations, uid, true);
+          const targetConvs = res.conversations.slice(0, INITIAL_CONV_HYDRATE_LIMIT);
+          await Promise.all(
+            targetConvs.map(async rc => {
+              try {
+                const msgRes = await apiRequest<{ messages: ChatMessage[] }>(
+                  `/api/conversations/${encodeURIComponent(rc.id)}/messages?limit=${INITIAL_MSG_BATCH_LIMIT}`
+                );
+                if (Array.isArray(msgRes?.messages)) {
+                  this.mergeRemoteMessages(rc.id, msgRes.messages, uid, isInitialHydration);
                 }
-              })
-            );
-          }
+              } catch {
+                // ignore
+              }
+            })
+          );
+        }
+        if (force || nowMs - lastPublicGroupsPullMs > 60000) {
+          await this.refreshPublicGroups(force);
         }
       } catch (err) {
-        console.warn('[ChatStore] Supabase hydrate notice:', err);
+        console.warn('[ChatStore] Backend hydrate notice:', err);
       } finally {
         initialHydrationDoneUids.add(uid);
         try {
@@ -625,11 +625,8 @@ export const chatStore = {
         } catch {
           // quiet
         }
-        const creds = getSupabaseCredentials();
         syncServiceWorkerState({
           uid,
-          supabaseUrl: creds.url,
-          supabaseAnonKey: creds.anonKey,
           seenIds: Array.from(notifiedMessageIds).slice(-150)
         }).catch(() => {});
       }
@@ -642,22 +639,15 @@ export const chatStore = {
     }
   },
 
-  // --- Supabase Cloud Hydration & Realtime Sync ---
-  async hydrateFromSupabase(uid: string) {
+  async hydrateFromBackend(uid: string) {
     if (!uid) return;
-    await initSupabaseRuntime();
-    if (!isSupabaseConfigured || !supabase) return;
+    connectRealtime(uid);
+    await this.pullRemoteChats(uid, false);
 
-    await this.pullRemoteChats(uid);
-
-    // Subscribe to realtime messages & conversations once per UID
     if (chatRealtimeUid !== uid) {
-      if (chatRealtimeChannel) {
-        try {
-          supabase.removeChannel(chatRealtimeChannel);
-        } catch {
-          // ignore
-        }
+      if (chatRealtimeUnsub) {
+        chatRealtimeUnsub();
+        chatRealtimeUnsub = null;
       }
       if (chatPollTimer) {
         clearInterval(chatPollTimer);
@@ -665,100 +655,122 @@ export const chatStore = {
       }
 
       chatRealtimeUid = uid;
-      try {
-        chatRealtimeChannel = supabase
-          .channel(`errorex_chat_${uid}`)
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'conversations' }, async payload => {
-            if (payload.eventType === 'DELETE') {
-              const oldId = (payload.old as any)?.id;
-              if (oldId) {
-                const filtered = this.getAllConversations().filter(c => c.id !== oldId);
-                this.saveConversations(filtered);
-              }
-              return;
-            }
-            const prevSnapshotMap = new Map(
-              this.getAllConversations().map(c => [c.id, c.lastMessageAt || ''])
-            );
-            const res = await fetchSupabaseConversationsResult(uid);
-            if (res.ok) {
-              this.mergeRemoteConversations(res.data, uid, true);
-              // Pull messages for new conversations or any conversation with a newer lastMessageAt
-              for (const rc of res.data) {
-                const localMsgs = this.getMessages(rc.id);
-                const prevLastAt = prevSnapshotMap.get(rc.id) || '';
-                const remoteLastAt = rc.lastMessageAt || '';
-                const hasNewerTimestamp =
-                  Boolean(remoteLastAt) &&
-                  (!prevLastAt || new Date(remoteLastAt).getTime() > new Date(prevLastAt).getTime());
-                if (localMsgs.length === 0 || hasNewerTimestamp) {
-                  const remoteMsgs = await fetchSupabaseMessages(rc.id);
-                  if (remoteMsgs.length > 0) {
-                    this.mergeRemoteMessages(rc.id, remoteMsgs, uid, false);
-                  }
-                }
-              }
-            }
-          })
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, async payload => {
-            const row = (payload.new || payload.old) as any;
-            if (!row?.conversation_id) return;
-
-            let myConvs = this.getConversations(uid);
-            if (!myConvs.some(c => c.id === row.conversation_id)) {
-              // Brand-new conversation might have just been created on another device!
-              const newConv = await fetchSupabaseConversationById(row.conversation_id);
-              if (!newConv || !Array.isArray(newConv.participants) || !newConv.participants.includes(uid)) {
-                return;
-              }
-              this.mergeRemoteConversations([newConv], uid);
-              myConvs = this.getConversations(uid);
-            }
-
-            const targetConv = myConvs.find(c => c.id === row.conversation_id);
-            if (targetConv?.isBlocked && row.sender_id !== uid) {
-              return;
-            }
-
-            const remoteMsgs = await fetchSupabaseMessages(row.conversation_id);
-            if (remoteMsgs.length > 0) {
-              this.mergeRemoteMessages(row.conversation_id, remoteMsgs, uid, false);
-            }
-          })
-          .subscribe();
-
-        if (typingSupabaseChannel) {
-          try {
-            supabase.removeChannel(typingSupabaseChannel);
-          } catch {
-            // ignore
+      chatRealtimeUnsub = subscribeRealtime(async event => {
+        if (event.type === 'ws:open') {
+          if (Date.now() - lastWakeSyncMs > 15000) {
+            lastWakeSyncMs = Date.now();
+            this.pullRemoteChats(uid, false).catch(() => {});
           }
+          return;
         }
-        typingSupabaseChannel = supabase
-          .channel('errorex_typing_global', {
-            config: { broadcast: { self: false } }
-          })
-          .on('broadcast', { event: 'typing' }, ({ payload }) => {
-            if (payload && payload.senderId && payload.senderId !== uid) {
-              applyIncomingTypingEvent(payload);
+        if (event.type === 'typing' && event.senderId && event.senderId !== uid) {
+          applyIncomingTypingEvent(event as any);
+          return;
+        }
+        if (
+          (event.type === 'conversation:update' || event.type === 'conversation:upsert') &&
+          event.conversation?.id
+        ) {
+          const conv = event.conversation as Conversation;
+          if (Array.isArray(conv.participants) && conv.participants.includes(uid)) {
+            this.mergeRemoteConversations([conv], uid, false);
+          }
+          this.syncGroupIntoPublicCache(conv);
+          return;
+        }
+        if (
+          (event.type === 'conversation:delete' || event.type === 'conversation:deleted') &&
+          (event.id || event.conversationId)
+        ) {
+          const targetId = event.id || event.conversationId;
+          const filtered = this.getAllConversations().filter(c => c.id !== targetId);
+          this.saveConversations(filtered);
+          this.removeGroupFromPublicCache(targetId);
+          return;
+        }
+        if ((event.type === 'message:new' || event.type === 'message:update') && event.message) {
+          const targetConvId = event.conversationId || event.message.conversationId;
+          if (!targetConvId) return;
+          const myConvs = this.getConversations(uid);
+          if (!myConvs.some(c => c.id === targetConvId)) {
+            await this.pullRemoteChats(uid, true);
+            return;
+          }
+          const targetConv = myConvs.find(c => c.id === targetConvId);
+          if (targetConv?.isBlocked && event.message.senderId !== uid) return;
+          this.mergeRemoteMessages(targetConvId, [event.message], uid, false);
+          return;
+        }
+        if (event.type === 'messages:deleted' && event.conversationId) {
+          if (event.scope === 'clear') {
+            this.saveMessages(event.conversationId, []);
+            return;
+          }
+          const idSet = new Set<string>(Array.isArray(event.messageIds) ? event.messageIds : []);
+          if (idSet.size === 0) return;
+          const msgs = this.getMessages(event.conversationId);
+          let changed = false;
+          msgs.forEach(m => {
+            if (!idSet.has(m.id)) return;
+            if (event.scope === 'everyone') {
+              m.text = '🚫 This message was deleted';
+              m.isDeleted = true;
+              m.deletedForEveryone = true;
+              m.mediaUrl = undefined;
+              m.mediaType = 'none';
+              changed = true;
+            } else if (event.userId) {
+              if (!m.deletedFor) m.deletedFor = [];
+              if (!m.deletedFor.includes(event.userId)) {
+                m.deletedFor.push(event.userId);
+                changed = true;
+              }
             }
-          })
-          .subscribe();
-      } catch {
-        // quiet
-      }
+          });
+          if (changed) this.saveMessages(event.conversationId, msgs);
+          return;
+        }
+        if (event.type === 'messages:delivered' && event.conversationId && Array.isArray(event.messageIds)) {
+          const idSet = new Set<string>(event.messageIds);
+          const msgs = this.getMessages(event.conversationId);
+          let changed = false;
+          msgs.forEach(m => {
+            if (idSet.has(m.id) && m.deliveryStatus === 'sent') {
+              m.deliveryStatus = 'delivered';
+              changed = true;
+            }
+          });
+          if (changed) this.saveMessages(event.conversationId, msgs);
+          return;
+        }
+        if (event.type === 'messages:read' && event.conversationId && Array.isArray(event.messageIds)) {
+          const idSet = new Set<string>(event.messageIds);
+          const readerId = event.readerId;
+          const msgs = this.getMessages(event.conversationId);
+          let changed = false;
+          msgs.forEach(m => {
+            if (idSet.has(m.id)) {
+              if (!m.readBy) m.readBy = [];
+              if (readerId && !m.readBy.includes(readerId)) {
+                m.readBy.push(readerId);
+                changed = true;
+              }
+              if (readerId !== m.senderId && m.deliveryStatus !== 'read') {
+                m.deliveryStatus = 'read';
+                changed = true;
+              }
+            }
+          });
+          if (changed) this.saveMessages(event.conversationId, msgs);
+        }
+      });
 
-      // 4s foreground poll + 12s background poll so minimized/mobile/tablet tabs still receive live alerts
+      // Fallback periodic reconciliation when WebSocket slept on mobile
       chatPollTimer = setInterval(() => {
         if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-        const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-        const now = Date.now();
-        if (isHidden) {
-          if (now - lastBackgroundPollMs < 11000) return;
-          lastBackgroundPollMs = now;
-        }
-        this.pullRemoteChats(uid).catch(() => {});
-      }, 4000);
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        this.pullRemoteChats(uid, false).catch(() => {});
+      }, 30000);
 
       if (cleanupWakeListeners) {
         cleanupWakeListeners();
@@ -766,17 +778,17 @@ export const chatStore = {
       }
       if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         const handleWake = () => {
-          if (document.visibilityState === 'visible' && navigator.onLine) {
-            this.pullRemoteChats(uid).catch(() => {});
+          const now = Date.now();
+          if (document.visibilityState === 'visible' && navigator.onLine && now - lastWakeSyncMs > 30000) {
+            lastWakeSyncMs = now;
+            this.pullRemoteChats(uid, false).catch(() => {});
           }
         };
         document.addEventListener('visibilitychange', handleWake);
         window.addEventListener('online', handleWake);
-        window.addEventListener('focus', handleWake);
         cleanupWakeListeners = () => {
           document.removeEventListener('visibilitychange', handleWake);
           window.removeEventListener('online', handleWake);
-          window.removeEventListener('focus', handleWake);
         };
       }
     }
@@ -789,33 +801,22 @@ export const chatStore = {
     );
     if (localMatch) return localMatch;
 
-    await initSupabaseRuntime();
-    if (!isSupabaseConfigured || !supabase) return null;
-
     try {
-      const remoteConvs = await fetchSupabaseConversations(myId);
-      if (remoteConvs.length > 0) {
-        this.mergeRemoteConversations(remoteConvs, myId);
-        const remoteMatch = remoteConvs.find(
+      const res = await apiRequest<{ conversations: Conversation[] }>('/api/conversations');
+      if (Array.isArray(res?.conversations)) {
+        this.mergeRemoteConversations(res.conversations, myId);
+        const match = res.conversations.find(
           c => !c.isGroup && Array.isArray(c.participants) && c.participants.includes(myId) && c.participants.includes(targetUid)
         );
-        if (remoteMatch) {
-          const remoteMsgs = await fetchSupabaseMessages(remoteMatch.id);
-          if (remoteMsgs.length > 0) {
-            this.mergeRemoteMessages(remoteMatch.id, remoteMsgs, myId);
+        if (match) {
+          const msgRes = await apiRequest<{ messages: ChatMessage[] }>(
+            `/api/conversations/${encodeURIComponent(match.id)}/messages`
+          ).catch(() => null);
+          if (msgRes?.messages) {
+            this.mergeRemoteMessages(match.id, msgRes.messages, myId);
           }
-          return remoteMatch;
+          return match;
         }
-      }
-      const detId = getDeterministicDirectConversationId(myId, targetUid);
-      const detConv = await fetchSupabaseConversationById(detId);
-      if (detConv && Array.isArray(detConv.participants) && detConv.participants.includes(myId)) {
-        this.mergeRemoteConversations([detConv], myId);
-        const remoteMsgs = await fetchSupabaseMessages(detConv.id);
-        if (remoteMsgs.length > 0) {
-          this.mergeRemoteMessages(detConv.id, remoteMsgs, myId);
-        }
-        return detConv;
       }
     } catch {
       // quiet
@@ -827,21 +828,16 @@ export const chatStore = {
   getAllConversations(): Conversation[] {
     try {
       const saved = localStorage.getItem(CONVERSATIONS_STORAGE_KEY);
-      if (saved) {
-        return JSON.parse(saved);
-      }
+      if (saved) return JSON.parse(saved);
     } catch (e) {
       console.warn('Could not read saved conversations:', e);
     }
     return [];
   },
 
-  // STRICT PRIVATE ISOLATION: A user ONLY sees conversations where they are a participant
   getConversations(forUserId?: string): Conversation[] {
     const all = this.getAllConversations();
-    if (!forUserId) {
-      return all;
-    }
+    if (!forUserId) return all;
     return all.filter(c => Array.isArray(c.participants) && c.participants.includes(forUserId));
   },
 
@@ -851,10 +847,7 @@ export const chatStore = {
     if (forUserId && conv.id === getSelfConversationId(forUserId)) return true;
     const parts = Array.isArray(conv.participants) ? conv.participants : [];
     if (parts.length === 0) return false;
-    if (parts.includes('vault_secure')) return true;
-    if (forUserId) {
-      return parts.every(p => p === forUserId);
-    }
+    if (forUserId) return parts.every(p => p === forUserId);
     return parts.length === 1;
   },
 
@@ -866,12 +859,12 @@ export const chatStore = {
     const selfId = getSelfConversationId(uid);
     const displayName = (profile?.displayName || stored.displayName || stored.username || 'You').trim() || 'You';
     const username = (profile?.username || stored.username || 'you').trim() || 'you';
-    const photoURL = profile?.photoURL !== undefined ? profile.photoURL : stored.photoURL || '';
+    const photoURL = sanitizeSlimUrl(profile?.photoURL !== undefined ? profile.photoURL : stored.photoURL || '');
     const bio = profile?.bio !== undefined ? profile.bio : stored.bio || 'Personal Space · Message Yourself';
     const privacy = profile?.privacySettings || stored.privacySettings || this.getPrivacySettings();
     const isOwner = isPermanentOwnerAccount({
       uid,
-      email: profile?.email || stored.email,
+      role: profile?.role ?? stored.role,
       isPermanentOwner: profile?.isPermanentOwner ?? stored.isPermanentOwner
     });
 
@@ -904,19 +897,21 @@ export const chatStore = {
       return updated;
     }
 
+    const detail = {
+      [uid]: {
+        displayName,
+        username,
+        photoURL: photoURL || '',
+        bio: bio || 'Personal Space · Message Yourself',
+        privacy,
+        isPermanentOwner: isOwner
+      }
+    };
+
     const selfConv: Conversation = {
       id: selfId,
       participants: [uid],
-      participantDetails: {
-        [uid]: {
-          displayName,
-          username,
-          photoURL: photoURL || '',
-          bio: bio || 'Personal Space · Message Yourself',
-          privacy,
-          isPermanentOwner: isOwner
-        }
-      },
+      participantDetails: detail,
       isGroup: false,
       lastMessageText: 'Personal notes & saved messages (You)',
       lastMessageSenderId: uid,
@@ -928,17 +923,19 @@ export const chatStore = {
 
     allConvs.unshift(selfConv);
     this.saveConversations(allConvs);
-    if (typeof navigator === 'undefined' || navigator.onLine) {
-      upsertSupabaseConversation(selfConv).catch(() => {});
-    }
+
+    apiRequest('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({ isGroup: false, targetUid: uid })
+    }).catch(() => {});
     return selfConv;
   },
 
   isPersonalGroup(conv?: Conversation | null, uid?: string): boolean {
     if (!conv || !conv.isGroup) return false;
+    if (conv.groupVisibility === 'public') return false;
     if (conv.isPersonalGroup) return true;
     if (uid && conv.id === getPersonalGroupId(uid)) return true;
-    if (uid && conv.ownerId === uid) return true;
     if (uid && Array.isArray(conv.participants) && conv.participants.length === 1 && conv.participants[0] === uid) {
       return true;
     }
@@ -981,11 +978,11 @@ export const chatStore = {
 
     const displayName = (profile?.displayName || stored.displayName || stored.username || 'Member').trim() || 'Member';
     const username = (profile?.username || stored.username || 'member').trim() || 'member';
-    const photoURL = profile?.photoURL !== undefined ? profile.photoURL : stored.photoURL || '';
+    const photoURL = sanitizeSlimUrl(profile?.photoURL !== undefined ? profile.photoURL : stored.photoURL || '');
     const privacy = profile?.privacySettings || stored.privacySettings || this.getPrivacySettings();
     const isOwner = isPermanentOwnerAccount({
       uid,
-      email: profile?.email || stored.email,
+      role: profile?.role ?? stored.role,
       isPermanentOwner: profile?.isPermanentOwner ?? stored.isPermanentOwner
     });
     const nowIso = new Date().toISOString();
@@ -1005,6 +1002,7 @@ export const chatStore = {
       },
       isGroup: true,
       isPersonalGroup: true,
+      groupVisibility: 'private',
       groupName: 'My Personal Group',
       groupDescription: 'Private personal group · Save notes, media or invite trusted friends anytime.',
       groupPhoto: photoURL || '',
@@ -1020,10 +1018,113 @@ export const chatStore = {
 
     allConvs.unshift(personalGroup);
     this.saveConversations(allConvs);
-    if (typeof navigator === 'undefined' || navigator.onLine) {
-      upsertSupabaseConversation(personalGroup).catch(() => {});
+    if (forceCreate) {
+      this.createGroupConversation({
+        groupName: 'My Personal Group',
+        groupDescription: personalGroup.groupDescription,
+        groupPhoto: photoURL || '',
+        isPersonalGroup: true,
+        groupVisibility: 'private',
+        creatorId: uid,
+        creatorProfile: profile
+      });
     }
     return personalGroup;
+  },
+
+  getPublicGroups(): Conversation[] {
+    try {
+      const saved = localStorage.getItem(PUBLIC_GROUPS_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return Array.isArray(parsed)
+          ? parsed.filter((c: Conversation) => c && c.isGroup && c.groupVisibility === 'public')
+          : [];
+      }
+    } catch {
+      // quiet
+    }
+    return [];
+  },
+
+  savePublicGroups(groups: Conversation[]) {
+    try {
+      localStorage.setItem(PUBLIC_GROUPS_STORAGE_KEY, JSON.stringify(groups));
+    } catch {
+      // quiet
+    }
+    notifyListeners();
+  },
+
+  syncGroupIntoPublicCache(group: Conversation) {
+    if (!group?.id) return;
+    const current = this.getPublicGroups().filter(c => c.id !== group.id);
+    if (group.isGroup && group.groupVisibility === 'public') {
+      this.savePublicGroups([group, ...current]);
+    } else {
+      this.savePublicGroups(current);
+    }
+  },
+
+  removeGroupFromPublicCache(conversationId: string) {
+    if (!conversationId) return;
+    const current = this.getPublicGroups();
+    if (current.some(c => c.id === conversationId)) {
+      this.savePublicGroups(current.filter(c => c.id !== conversationId));
+    }
+  },
+
+  async refreshPublicGroups(force = false): Promise<Conversation[]> {
+    const now = Date.now();
+    if (!force && now - lastPublicGroupsPullMs < 20000) {
+      return this.getPublicGroups();
+    }
+    lastPublicGroupsPullMs = now;
+
+    try {
+      const res = await apiRequest<{ groups: Conversation[] }>('/api/groups/public');
+      if (Array.isArray(res?.groups)) {
+        this.savePublicGroups(res.groups);
+        return res.groups;
+      }
+    } catch {
+      // fallback to cache
+    }
+    return this.getPublicGroups();
+  },
+
+  async joinPublicGroup(
+    conversationId: string,
+    joiningProfile?: Partial<UserProfile> | null
+  ): Promise<{ ok: boolean; error?: string; conversation?: Conversation }> {
+    const stored = this.getUserProfile();
+    const uid = joiningProfile?.uid || stored.uid;
+    if (!uid) {
+      return { ok: false, error: 'Please sign in to join a group.' };
+    }
+
+    try {
+      const res = await apiRequest<{ conversation: Conversation }>(
+        `/api/groups/${encodeURIComponent(conversationId)}/join`,
+        { method: 'POST' }
+      );
+      if (res?.conversation) {
+        const remaining = this.getAllConversations().filter(c => c.id !== res.conversation.id);
+        this.saveConversations([res.conversation, ...remaining]);
+        this.syncGroupIntoPublicCache(res.conversation);
+        const msgsRes = await apiRequest<{ messages: ChatMessage[] }>(
+          `/api/conversations/${encodeURIComponent(res.conversation.id)}/messages`
+        ).catch(() => null);
+        if (msgsRes?.messages) {
+          this.mergeRemoteMessages(res.conversation.id, msgsRes.messages, uid, true);
+        }
+        return { ok: true, conversation: res.conversation };
+      }
+      return { ok: false, error: 'Could not join group.' };
+    } catch (err: any) {
+      this.removeGroupFromPublicCache(conversationId);
+      return { ok: false, error: err?.message || 'Could not join group.' };
+    }
   },
 
   createGroupConversation(params: {
@@ -1031,6 +1132,7 @@ export const chatStore = {
     groupDescription?: string;
     groupPhoto?: string;
     isPersonalGroup?: boolean;
+    groupVisibility?: 'public' | 'private';
     creatorId: string;
     creatorProfile?: Partial<UserProfile> | null;
     members?: UserProfile[];
@@ -1040,6 +1142,7 @@ export const chatStore = {
       groupDescription = '',
       groupPhoto = '',
       isPersonalGroup = false,
+      groupVisibility = 'private',
       creatorId,
       creatorProfile,
       members = []
@@ -1049,19 +1152,16 @@ export const chatStore = {
     const privacy = creatorProfile?.privacySettings || stored.privacySettings || this.getPrivacySettings();
     const isOwner = isPermanentOwnerAccount({
       uid: creatorId,
-      email: creatorProfile?.email || stored.email,
+      role: creatorProfile?.role ?? stored.role,
       isPermanentOwner: creatorProfile?.isPermanentOwner ?? stored.isPermanentOwner
     });
 
-    const participantIds = Array.from(
-      new Set([creatorId, ...members.map(m => m.uid).filter(Boolean)])
-    );
-
+    const participantIds = Array.from(new Set([creatorId, ...members.map(m => m.uid).filter(Boolean)]));
     const participantDetails: Conversation['participantDetails'] = {
       [creatorId]: {
         displayName: creatorProfile?.displayName || stored.displayName || 'Admin',
         username: creatorProfile?.username || stored.username || 'admin',
-        photoURL: creatorProfile?.photoURL || stored.photoURL || '',
+        photoURL: sanitizeSlimUrl(creatorProfile?.photoURL || stored.photoURL || ''),
         bio: creatorProfile?.bio || stored.bio || 'Available on ERROREX',
         privacy,
         isPermanentOwner: isOwner
@@ -1073,7 +1173,7 @@ export const chatStore = {
       participantDetails[m.uid] = {
         displayName: m.displayName || m.username || 'Member',
         username: m.username || 'member',
-        photoURL: m.photoURL || '',
+        photoURL: sanitizeSlimUrl(m.photoURL || ''),
         bio: m.bio || 'Available on ERROREX',
         privacy: m.privacySettings,
         isPermanentOwner: isPermanentOwnerAccount(m)
@@ -1081,20 +1181,28 @@ export const chatStore = {
     });
 
     const nowIso = new Date().toISOString();
-    const soloMode = participantIds.length <= 1;
+    const visibility: 'public' | 'private' = groupVisibility === 'public' ? 'public' : 'private';
+    const soloMode = visibility === 'private' && participantIds.length <= 1;
     const creatorLabel = creatorProfile?.displayName || stored.displayName || 'Admin';
-    const summaryText = soloMode
-      ? `Personal group "${groupName.trim()}" created · Only you`
-      : `Group "${groupName.trim()}" created by ${creatorLabel} (${participantIds.length} members)`;
-    const newGroup: Conversation = {
-      id: generateUUID(),
+    const summaryText =
+      visibility === 'public'
+        ? `Public group "${groupName.trim()}" created by ${creatorLabel} (${participantIds.length} ${participantIds.length === 1 ? 'member' : 'members'})`
+        : soloMode
+        ? `Personal group "${groupName.trim()}" created · Only you`
+        : `Private group "${groupName.trim()}" created by ${creatorLabel} (${participantIds.length} members)`;
+
+    const groupId = generateUUID();
+    const cleanGroupPhoto = sanitizeSlimUrl(groupPhoto);
+    const optimisticGroup: Conversation = {
+      id: groupId,
       participants: participantIds,
       participantDetails,
       isGroup: true,
-      isPersonalGroup: isPersonalGroup || soloMode,
+      isPersonalGroup: visibility === 'public' ? false : Boolean(isPersonalGroup || soloMode),
+      groupVisibility: visibility,
       groupName: groupName.trim(),
       groupDescription: groupDescription.trim(),
-      groupPhoto: groupPhoto || '',
+      groupPhoto: cleanGroupPhoto,
       ownerId: creatorId,
       adminIds: [creatorId],
       lastMessageText: summaryText,
@@ -1105,30 +1213,46 @@ export const chatStore = {
       unreadCount: 0
     };
 
-    const welcomeMsg: ChatMessage = {
-      id: generateUUID(),
-      conversationId: newGroup.id,
-      senderId: 'system',
-      senderName: creatorLabel,
-      text: summaryText,
-      mediaType: 'none',
-      deliveryStatus: 'read',
-      readBy: participantIds,
-      createdAt: nowIso
-    };
-
     const allConvs = this.getAllConversations();
-    allConvs.unshift(newGroup);
-    this.saveMessages(newGroup.id, [welcomeMsg]);
+    allConvs.unshift(optimisticGroup);
     this.saveConversations(allConvs);
-    if (typeof navigator === 'undefined' || navigator.onLine) {
-      upsertSupabaseConversation(newGroup).then(saved => {
-        if (saved) {
-          upsertSupabaseMessage(welcomeMsg, newGroup).catch(() => {});
+    this.syncGroupIntoPublicCache(optimisticGroup);
+
+    apiRequest<{ conversation: Conversation }>('/api/conversations', {
+      method: 'POST',
+      body: JSON.stringify({
+        isGroup: true,
+        isPersonalGroup: optimisticGroup.isPersonalGroup,
+        groupVisibility: visibility,
+        groupName: optimisticGroup.groupName,
+        groupDescription: optimisticGroup.groupDescription,
+        groupPhoto: cleanGroupPhoto,
+        memberIds: participantIds.filter(id => id !== creatorId)
+      })
+    })
+      .then(res => {
+        if (!res?.conversation) return;
+        const created = res.conversation;
+        const curMsgs = this.getMessages(groupId);
+        if (curMsgs.length > 0) {
+          this.saveMessages(
+            created.id,
+            curMsgs.map(m => ({ ...m, conversationId: created.id }))
+          );
+          try {
+            localStorage.removeItem(MESSAGES_STORAGE_KEY_PREFIX + groupId);
+          } catch {
+            // quiet
+          }
         }
-      }).catch(() => {});
-    }
-    return newGroup;
+        const replaced = this.getAllConversations().map(c => (c.id === groupId ? created : c));
+        this.saveConversations(replaced);
+        this.removeGroupFromPublicCache(groupId);
+        this.syncGroupIntoPublicCache(created);
+      })
+      .catch(() => {});
+
+    return optimisticGroup;
   },
 
   updateGroupConversation(
@@ -1138,6 +1262,7 @@ export const chatStore = {
       groupDescription?: string;
       groupPhoto?: string;
       isPersonalGroup?: boolean;
+      groupVisibility?: 'public' | 'private';
       participants?: string[];
       participantDetails?: Conversation['participantDetails'];
       adminIds?: string[];
@@ -1152,14 +1277,33 @@ export const chatStore = {
     const current = allConvs[idx];
     const nowIso = new Date().toISOString();
     const noteText = updates.systemNote?.trim();
+    const nextVisibility: 'public' | 'private' =
+      updates.groupVisibility !== undefined
+        ? updates.groupVisibility
+        : current.groupVisibility === 'public'
+        ? 'public'
+        : 'private';
+    const nextIsPersonal =
+      nextVisibility === 'public'
+        ? false
+        : updates.isPersonalGroup !== undefined
+        ? updates.isPersonalGroup
+        : current.isPersonalGroup;
+
+    const cleanGroupPhoto =
+      updates.groupPhoto !== undefined ? sanitizeSlimUrl(updates.groupPhoto) : current.groupPhoto;
+
     const updated: Conversation = {
       ...current,
       ...(updates.groupName !== undefined ? { groupName: updates.groupName.trim() } : {}),
       ...(updates.groupDescription !== undefined ? { groupDescription: updates.groupDescription.trim() } : {}),
-      ...(updates.groupPhoto !== undefined ? { groupPhoto: updates.groupPhoto } : {}),
-      ...(updates.isPersonalGroup !== undefined ? { isPersonalGroup: updates.isPersonalGroup } : {}),
+      ...(updates.groupPhoto !== undefined ? { groupPhoto: cleanGroupPhoto } : {}),
+      isPersonalGroup: nextIsPersonal,
+      groupVisibility: nextVisibility,
       ...(updates.participants !== undefined ? { participants: updates.participants } : {}),
-      ...(updates.participantDetails !== undefined ? { participantDetails: updates.participantDetails } : {}),
+      ...(updates.participantDetails !== undefined
+        ? { participantDetails: sanitizeParticipantDetails(updates.participantDetails) }
+        : {}),
       ...(updates.adminIds !== undefined ? { adminIds: updates.adminIds } : {}),
       ...(noteText
         ? {
@@ -1171,9 +1315,8 @@ export const chatStore = {
       updatedAt: nowIso
     };
 
-    let noteMsg: ChatMessage | null = null;
     if (noteText) {
-      noteMsg = {
+      const noteMsg: ChatMessage = {
         id: generateUUID(),
         conversationId,
         senderId: 'system',
@@ -1190,80 +1333,49 @@ export const chatStore = {
 
     allConvs[idx] = updated;
     this.saveConversations([...allConvs]);
-    if (typeof navigator === 'undefined' || navigator.onLine) {
-      upsertSupabaseConversation(updated)
-        .then(saved => {
-          if (saved && noteMsg) {
-            upsertSupabaseMessage(noteMsg, updated).catch(() => {});
-          }
-        })
-        .catch(() => {});
-    }
+    this.syncGroupIntoPublicCache(updated);
+
+    apiRequest<{ conversation: Conversation }>(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        groupName: updates.groupName,
+        groupDescription: updates.groupDescription,
+        groupPhoto: cleanGroupPhoto,
+        groupVisibility: updates.groupVisibility,
+        isPersonalGroup: updates.isPersonalGroup,
+        participants: updates.participants,
+        participantDetails: updates.participantDetails
+          ? sanitizeParticipantDetails(updates.participantDetails)
+          : undefined,
+        adminIds: updates.adminIds,
+        systemNote: updates.systemNote
+      })
+    })
+      .then(res => {
+        if (res?.conversation) {
+          const list = this.getAllConversations().map(c => (c.id === res.conversation.id ? res.conversation : c));
+          this.saveConversations(list);
+          this.syncGroupIntoPublicCache(res.conversation);
+        }
+      })
+      .catch(() => {});
+
     return updated;
   },
 
-  leaveGroupConversation(conversationId: string, userId: string, memberName?: string) {
-    const allConvs = this.getAllConversations();
-    const idx = allConvs.findIndex(c => c.id === conversationId);
-    if (idx === -1) return;
-    const conv = allConvs[idx];
-    const leavingLabel =
-      memberName ||
-      conv.participantDetails?.[userId]?.displayName ||
-      conv.participantDetails?.[userId]?.username ||
-      'A member';
-    const remaining = (conv.participants || []).filter(p => p !== userId);
-    if (remaining.length === 0) {
-      this.deleteConversation(conversationId);
-      return;
-    }
-    const nextDetails = { ...(conv.participantDetails || {}) };
-    delete nextDetails[userId];
-    const nextAdmins = (conv.adminIds || []).filter(id => id !== userId);
-    if (nextAdmins.length === 0 && remaining[0]) {
-      nextAdmins.push(remaining[0]);
-    }
-    const nowIso = new Date().toISOString();
-    const leaveText = `${leavingLabel} left the group`;
-    const updated: Conversation = {
-      ...conv,
-      participants: remaining,
-      participantDetails: nextDetails,
-      adminIds: nextAdmins,
-      ownerId: conv.ownerId === userId ? remaining[0] : conv.ownerId,
-      lastMessageText: leaveText,
-      lastMessageSenderId: 'system',
-      lastMessageAt: nowIso,
-      updatedAt: nowIso
-    };
-    const leaveMsg: ChatMessage = {
-      id: generateUUID(),
-      conversationId,
-      senderId: 'system',
-      senderName: leavingLabel,
-      text: leaveText,
-      mediaType: 'none',
-      deliveryStatus: 'read',
-      readBy: remaining,
-      createdAt: nowIso
-    };
-    // Remove group from leaving user's local list immediately, while syncing updated participants to Supabase
-    const localRemainingConvs = allConvs.filter(c => c.id !== conversationId);
+  leaveGroupConversation(conversationId: string, _userId: string, _memberName?: string) {
+    const localRemainingConvs = this.getAllConversations().filter(c => c.id !== conversationId);
     this.saveConversations(localRemainingConvs);
+    this.removeGroupFromPublicCache(conversationId);
     try {
       localStorage.removeItem(MESSAGES_STORAGE_KEY_PREFIX + conversationId);
     } catch {
       // quiet
     }
-    if (typeof navigator === 'undefined' || navigator.onLine) {
-      upsertSupabaseConversation(updated)
-        .then(saved => {
-          if (saved) {
-            upsertSupabaseMessage(leaveMsg, updated).catch(() => {});
-          }
-        })
-        .catch(() => {});
-    }
+
+    apiRequest(`/api/groups/${encodeURIComponent(conversationId)}/leave`, {
+      method: 'POST'
+    }).catch(() => {});
   },
 
   saveConversations(conversations: Conversation[]) {
@@ -1276,9 +1388,7 @@ export const chatStore = {
     try {
       const key = MESSAGES_STORAGE_KEY_PREFIX + conversationId;
       const saved = localStorage.getItem(key);
-      if (saved) {
-        return JSON.parse(saved);
-      }
+      if (saved) return JSON.parse(saved);
     } catch (e) {
       console.warn('Could not read messages:', e);
     }
@@ -1310,7 +1420,6 @@ export const chatStore = {
     const targetConv = convs.find(c => c.id === conversationId);
 
     if (targetConv?.isBlocked && senderId !== 'system') {
-      console.warn('Blocked conversation: message cannot be sent or received.');
       return {
         id: generateUUID(),
         conversationId,
@@ -1323,12 +1432,6 @@ export const chatStore = {
     }
 
     const otherParticipantId = targetConv?.participants.find(p => p !== senderId);
-    const contacts = this.getContacts();
-    const otherUsername = targetConv?.participantDetails?.[otherParticipantId || '']?.username;
-    const recipientContact = contacts.find(
-      c => c.id === otherParticipantId || (otherUsername && c.username.toLowerCase() === otherUsername.toLowerCase())
-    );
-
     let directoryProfiles: UserProfile[] = [];
     try {
       const rawProfiles = localStorage.getItem('errorex_standalone_db_userProfiles');
@@ -1339,11 +1442,6 @@ export const chatStore = {
     const liveDirectoryUser = directoryProfiles.find(p => p.uid === otherParticipantId);
     const browserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
-    const isVaultOrLocalOnly =
-      otherParticipantId === 'vault_secure' ||
-      conversationId === 'conv_vault' ||
-      (!liveDirectoryUser && Boolean(otherParticipantId?.startsWith('user_17')));
-
     const isSoloPersonalSpace = Boolean(
       (targetConv?.isGroup && targetConv.participants.length <= 1 && targetConv.participants.includes(senderId)) ||
         (targetConv && this.isSelfConversation(targetConv, senderId))
@@ -1353,12 +1451,8 @@ export const chatStore = {
       ? false
       : targetConv?.isGroup
       ? true
-      : otherParticipantId === 'vault_secure' || conversationId === 'conv_vault'
-      ? true
       : liveDirectoryUser
       ? isUserCurrentlyOnline(liveDirectoryUser)
-      : recipientContact
-      ? recipientContact.isOnline !== false
       : false;
 
     const initialDeliveryStatus: 'sent' | 'delivered' | 'read' =
@@ -1368,13 +1462,15 @@ export const chatStore = {
         ? 'delivered'
         : 'sent';
 
+    const cleanMediaUrl = mediaUrl ? sanitizeSlimUrl(mediaUrl) || mediaUrl : undefined;
+
     const newMsg: ChatMessage = {
       id: generateUUID(),
       conversationId,
       senderId,
       senderName,
       text,
-      mediaUrl,
+      mediaUrl: cleanMediaUrl,
       mediaType,
       ...(typeof audioDuration === 'number' && audioDuration > 0 ? { audioDuration } : {}),
       createdAt: nowIso,
@@ -1389,105 +1485,60 @@ export const chatStore = {
     messages.push(newMsg);
     this.saveMessages(conversationId, messages);
 
+    let lastPreviewText = text;
+    const isCustomMediaSticker =
+      text.trim().startsWith('[PHOTO_STICKER]') ||
+      text.trim().startsWith('[VIDEO_STICKER]');
+    const isOnceVoice = text.trim().startsWith('[ONCE_VOICE]');
+    lastPreviewText =
+      isCustomMediaSticker
+        ? text
+        : mediaType === 'image'
+        ? '📷 Photo'
+        : mediaType === 'video'
+        ? '🎥 Video'
+        : mediaType === 'audio'
+        ? isOnceVoice
+          ? '① 1x Voice Memo'
+          : '🎤 Voice Memo'
+        : text;
+
     if (targetConv) {
-      const isCustomMediaSticker =
-        text.trim().startsWith('[PHOTO_STICKER]') ||
-        text.trim().startsWith('[VIDEO_STICKER]');
-      const isOnceVoice = text.trim().startsWith('[ONCE_VOICE]');
-      targetConv.lastMessageText =
-        isCustomMediaSticker
-          ? text
-          : mediaType === 'image'
-          ? '📷 Photo'
-          : mediaType === 'audio'
-          ? isOnceVoice
-            ? '① 1x Voice Memo'
-            : '🎤 Voice Memo'
-          : text;
+      targetConv.lastMessageText = lastPreviewText;
       targetConv.lastMessageSenderId = senderId;
       targetConv.lastMessageAt = nowIso;
       targetConv.updatedAt = nowIso;
       targetConv.unreadCount = 0;
-
-      // Mirror sender's current display profile, bio & privacy settings inside participantDetails
-      if (senderId !== 'system') {
-        const myProfile = this.getUserProfile();
-        const myPrivacy = this.getPrivacySettings();
-        const isOwner = isPermanentOwnerAccount(myProfile);
-        targetConv.participantDetails = {
-          ...(targetConv.participantDetails || {}),
-          [senderId]: {
-            ...(targetConv.participantDetails?.[senderId] || {}),
-            displayName: myProfile.displayName || senderName,
-            username: myProfile.username || targetConv.participantDetails?.[senderId]?.username || 'user',
-            photoURL: myProfile.photoURL ?? targetConv.participantDetails?.[senderId]?.photoURL ?? '',
-            bio: myProfile.bio ?? targetConv.participantDetails?.[senderId]?.bio ?? 'Available on ERROREX',
-            privacy: myPrivacy,
-            ...(isOwner ? { isPermanentOwner: true } : {})
-          }
-        };
-      }
-
       this.saveConversations([...convs]);
-
-      if (browserOnline) {
-        // Sequential sync: upsert parent conversation first, then message, then Web Push to recipients!
-        upsertSupabaseConversation(targetConv).then(() => {
-          upsertSupabaseMessage(newMsg, targetConv).then(() => {
-            if (senderId !== 'system' && Array.isArray(targetConv.participants)) {
-              const recipients = targetConv.participants.filter(
-                p => p && p !== senderId && p !== 'vault_secure'
-              );
-              if (recipients.length > 0) {
-                triggerPushNotificationForUsers(recipients, {
-                  alertType: 'message',
-                  conversationId,
-                  tag: `calc-msg-${conversationId}`
-                }).catch(() => {});
-              }
-            }
-          });
-        });
-      }
-    } else if (browserOnline) {
-      upsertSupabaseMessage(newMsg);
     }
 
-    // Only simulate instant read for Vault / non-cloud local placeholder chats;
-    // real cloud members mark 'read' authentically via markAsRead -> Supabase Realtime!
-    if (isRecipientOnline && isVaultOrLocalOnly && !isSupabaseConfigured) {
-      setTimeout(() => {
-        const currentMsgs = this.getMessages(conversationId);
-        const targetMsg = currentMsgs.find(m => m.id === newMsg.id);
-        if (targetMsg && targetMsg.deliveryStatus === 'delivered') {
-          targetMsg.deliveryStatus = 'read';
-          if (!targetMsg.readBy) targetMsg.readBy = [];
-          if (otherParticipantId && !targetMsg.readBy.includes(otherParticipantId)) {
-            targetMsg.readBy.push(otherParticipantId);
+    if (senderId !== 'system') {
+      enqueueConversationOp(conversationId, () =>
+        apiRequest<{ message: ChatMessage }>(
+          `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              id: newMsg.id,
+              text: newMsg.text,
+              mediaType: newMsg.mediaType || 'none',
+              mediaUrl: newMsg.mediaUrl || null,
+              audioDuration: newMsg.audioDuration ?? null,
+              replyToMessageId: newMsg.replyToMessageId || null,
+              replyToText: newMsg.replyToText || null
+            })
           }
-          this.saveMessages(conversationId, currentMsgs);
-          if (typeof navigator === 'undefined' || navigator.onLine) {
-            upsertSupabaseMessage(targetMsg, targetConv);
+        )
+      )
+        .then(res => {
+          if (res?.message) {
+            this.mergeRemoteMessages(conversationId, [res.message], senderId, true);
           }
-        }
-      }, 1800);
+        })
+        .catch(() => {});
     }
 
     return newMsg;
-  },
-
-  async syncPendingToSupabase(uid: string) {
-    await initSupabaseRuntime();
-    if (!isSupabaseConfigured || !uid) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    const convs = this.getConversations(uid);
-    for (const conv of convs) {
-      await upsertSupabaseConversation(conv);
-      const msgs = this.getMessages(conv.id);
-      for (const m of msgs) {
-        await upsertSupabaseMessage(m, conv);
-      }
-    }
   },
 
   markAsRead(conversationId: string, userId?: string) {
@@ -1511,40 +1562,16 @@ export const chatStore = {
 
     if (userId) {
       let msgsChanged = false;
-      const toSync: ChatMessage[] = [];
       messages.forEach(m => {
         if (!m.readBy) m.readBy = [];
-
         if (sendReadReceipt) {
-          const needsReadBy = !m.readBy.includes(userId);
-          const needsReadStatus =
-            m.senderId !== userId &&
-            m.senderId !== 'system' &&
-            m.deliveryStatus !== 'read';
-
-          if (needsReadBy) {
+          if (!m.readBy.includes(userId)) {
             m.readBy.push(userId);
             msgsChanged = true;
           }
-          if (needsReadStatus) {
+          if (m.senderId !== userId && m.senderId !== 'system' && m.deliveryStatus !== 'read') {
             m.deliveryStatus = 'read';
             msgsChanged = true;
-          }
-          if ((needsReadBy || needsReadStatus) && m.senderId !== userId && m.senderId !== 'system') {
-            toSync.push(m);
-          }
-        } else {
-          // Read receipts OFF: never send 'read' or push viewer into readBy; only confirm 'delivered' if online
-          const browserOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
-          if (
-            browserOnline &&
-            m.senderId !== userId &&
-            m.senderId !== 'system' &&
-            m.deliveryStatus === 'sent'
-          ) {
-            m.deliveryStatus = 'delivered';
-            msgsChanged = true;
-            toSync.push(m);
           }
         }
       });
@@ -1552,10 +1579,11 @@ export const chatStore = {
       if (msgsChanged) {
         this.saveMessages(conversationId, messages);
       }
-      if (toSync.length > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
-        toSync.forEach(m => {
-          upsertSupabaseMessage(m, conv).catch(() => {});
-        });
+
+      if (sendReadReceipt && msgsChanged) {
+        apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/read`, {
+          method: 'POST'
+        }).catch(() => {});
       }
     }
 
@@ -1577,6 +1605,11 @@ export const chatStore = {
       // quiet
     }
     this.saveConversations([...convs]);
+
+    apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/prefs`, {
+      method: 'PATCH',
+      body: JSON.stringify({ forceUnread: true })
+    }).catch(() => {});
   },
 
   deleteMessage(conversationId: string, messageId: string) {
@@ -1584,29 +1617,7 @@ export const chatStore = {
   },
 
   deleteMessageForEveryone(conversationId: string, messageId: string) {
-    const messages = this.getMessages(conversationId);
-    const msg = messages.find(m => m.id === messageId);
-    const convs = this.getAllConversations();
-    const targetConv = convs.find(c => c.id === conversationId);
-
-    if (msg) {
-      msg.text = '🚫 This message was deleted';
-      msg.isDeleted = true;
-      msg.deletedForEveryone = true;
-      msg.mediaUrl = undefined;
-      msg.mediaType = 'none';
-      this.saveMessages(conversationId, messages);
-      upsertSupabaseMessage(msg, targetConv);
-
-      if (targetConv && targetConv.lastMessageText) {
-        const lastMsg = messages[messages.length - 1];
-        if (lastMsg && lastMsg.id === messageId) {
-          targetConv.lastMessageText = '🚫 This message was deleted';
-          this.saveConversations([...convs]);
-          upsertSupabaseConversation(targetConv);
-        }
-      }
-    }
+    this.deleteMessagesForEveryone(conversationId, [messageId]);
   },
 
   deleteMessageForMe(conversationId: string, messageId: string, userId: string) {
@@ -1619,7 +1630,7 @@ export const chatStore = {
     const messages = this.getMessages(conversationId);
     const convs = this.getAllConversations();
     const targetConv = convs.find(c => c.id === conversationId);
-    const updatedMsgs: ChatMessage[] = [];
+    let updatedCount = 0;
 
     messages.forEach(msg => {
       if (idSet.has(msg.id)) {
@@ -1628,22 +1639,22 @@ export const chatStore = {
         msg.deletedForEveryone = true;
         msg.mediaUrl = undefined;
         msg.mediaType = 'none';
-        updatedMsgs.push(msg);
+        updatedCount += 1;
       }
     });
 
-    if (updatedMsgs.length > 0) {
+    if (updatedCount > 0) {
       this.saveMessages(conversationId, messages);
-      updatedMsgs.forEach(m => {
-        upsertSupabaseMessage(m, targetConv).catch(() => {});
-      });
-
       const lastMsg = messages[messages.length - 1];
       if (targetConv && lastMsg && idSet.has(lastMsg.id)) {
         targetConv.lastMessageText = '🚫 This message was deleted';
         this.saveConversations([...convs]);
-        upsertSupabaseConversation(targetConv);
       }
+
+      apiRequest('/api/messages/delete', {
+        method: 'POST',
+        body: JSON.stringify({ conversationId, messageIds, scope: 'everyone' })
+      }).catch(() => {});
     }
   },
 
@@ -1651,8 +1662,7 @@ export const chatStore = {
     if (!Array.isArray(messageIds) || messageIds.length === 0) return;
     const idSet = new Set(messageIds);
     const messages = this.getMessages(conversationId);
-    const targetConv = this.getAllConversations().find(c => c.id === conversationId);
-    const updatedMsgs: ChatMessage[] = [];
+    let updatedCount = 0;
 
     messages.forEach(msg => {
       if (idSet.has(msg.id)) {
@@ -1660,15 +1670,16 @@ export const chatStore = {
         if (!msg.deletedFor.includes(userId)) {
           msg.deletedFor.push(userId);
         }
-        updatedMsgs.push(msg);
+        updatedCount += 1;
       }
     });
 
-    if (updatedMsgs.length > 0) {
+    if (updatedCount > 0) {
       this.saveMessages(conversationId, messages);
-      updatedMsgs.forEach(m => {
-        upsertSupabaseMessage(m, targetConv).catch(() => {});
-      });
+      apiRequest('/api/messages/delete', {
+        method: 'POST',
+        body: JSON.stringify({ conversationId, messageIds, scope: 'me' })
+      }).catch(() => {});
     }
   },
 
@@ -1679,30 +1690,43 @@ export const chatStore = {
     if (conv) {
       conv.lastMessageText = 'Messages cleared';
       this.saveConversations([...currentConvs]);
-      upsertSupabaseConversation(conv);
     }
+    apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/clear`, {
+      method: 'POST'
+    }).catch(() => {});
   },
 
   editMessage(conversationId: string, messageId: string, newText: string) {
     const messages = this.getMessages(conversationId);
     const msg = messages.find(m => m.id === messageId);
-    const targetConv = this.getAllConversations().find(c => c.id === conversationId);
     if (msg) {
       msg.text = newText;
       msg.isEdited = true;
       this.saveMessages(conversationId, messages);
-      upsertSupabaseMessage(msg, targetConv);
+      apiRequest(`/api/messages/${encodeURIComponent(messageId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ text: newText })
+      }).catch(() => {});
     }
   },
 
   reactToMessage(conversationId: string, messageId: string, emoji: string, userId: string) {
     const messages = this.getMessages(conversationId);
     const msg = messages.find(m => m.id === messageId);
-    const targetConv = this.getAllConversations().find(c => c.id === conversationId);
     if (msg) {
-      msg.reactions = { ...(msg.reactions || {}), [userId]: emoji };
+      const nextReactions = { ...(msg.reactions || {}) };
+      if (nextReactions[userId] === emoji) {
+        delete nextReactions[userId];
+      } else {
+        nextReactions[userId] = emoji;
+      }
+      msg.reactions = nextReactions;
       this.saveMessages(conversationId, messages);
-      upsertSupabaseMessage(msg, targetConv);
+
+      apiRequest(`/api/messages/${encodeURIComponent(messageId)}/react`, {
+        method: 'POST',
+        body: JSON.stringify({ emoji })
+      }).catch(() => {});
     }
   },
 
@@ -1718,7 +1742,7 @@ export const chatStore = {
 
   isOneTimeVoiceConsumed(messageId: string, userId: string, reactions?: Record<string, string>): boolean {
     if (!messageId || !userId) return false;
-    if (reactions && Boolean(reactions[`__once_${userId}`])) {
+    if (reactions && (Boolean(reactions[`__once_${userId}`]) || reactions[userId] === '🎙️✓')) {
       return true;
     }
     return readConsumedOnceVoiceSet().has(`${messageId}::${userId}`);
@@ -1730,19 +1754,21 @@ export const chatStore = {
 
     const messages = this.getMessages(conversationId);
     const msg = messages.find(m => m.id === messageId);
-    const targetConv = this.getAllConversations().find(c => c.id === conversationId);
     if (msg) {
       msg.reactions = {
         ...(msg.reactions || {}),
-        [`__once_${userId}`]: new Date().toISOString()
+        [`__once_${userId}`]: new Date().toISOString(),
+        [userId]: '🎙️✓'
       };
-      // Permanently clear playable audio blob from recipient's local store once listened
       if (msg.senderId !== userId) {
         msg.mediaUrl = undefined;
       }
       this.saveMessages(conversationId, messages);
-      upsertSupabaseMessage(msg, targetConv).catch(() => {});
     }
+
+    apiRequest(`/api/messages/${encodeURIComponent(messageId)}/consume-voice`, {
+      method: 'POST'
+    }).catch(() => {});
   },
 
   createConversation(
@@ -1759,7 +1785,6 @@ export const chatStore = {
     const nowIso = new Date().toISOString();
     const uName = customUsername || name.toLowerCase().replace(/\s+/g, '_');
 
-    // Try resolving real targetUid from directoryProfiles if caller didn't pass one
     let resolvedTargetUid = targetUid;
     if (!resolvedTargetUid && uName) {
       try {
@@ -1782,11 +1807,10 @@ export const chatStore = {
     const myId = creatorId || myProfile.uid || 'current_user';
     const myDisplayName = creatorDetails?.displayName || myProfile.displayName || 'You';
     const myUsername = creatorDetails?.username || myProfile.username || 'user';
-    const myPhoto = creatorDetails?.photoURL || myProfile.photoURL || '';
+    const myPhoto = sanitizeSlimUrl(creatorDetails?.photoURL || myProfile.photoURL || '');
     const myBio = myProfile.bio || 'Available on ERROREX';
 
-    // Reuse existing 1-on-1 conversation if present locally
-    if (!isGroup && resolvedTargetUid && resolvedTargetUid !== 'vault_secure') {
+    if (!isGroup && resolvedTargetUid) {
       const existing = allConvs.find(
         c =>
           !c.isGroup &&
@@ -1794,38 +1818,37 @@ export const chatStore = {
           c.participants.includes(myId) &&
           c.participants.includes(resolvedTargetUid!)
       );
-      if (existing) {
-        return existing;
-      }
+      if (existing) return existing;
     }
 
-    // Use deterministic UUID for 1-on-1 DMs so Cloudflare Pages peers share the exact same row
-    const id =
-      !isGroup && resolvedTargetUid && resolvedTargetUid !== 'vault_secure'
-        ? getDeterministicDirectConversationId(myId, resolvedTargetUid)
-        : generateUUID();
+    const id = !isGroup && resolvedTargetUid
+      ? getDeterministicDirectConversationId(myId, resolvedTargetUid)
+      : generateUUID();
+
+    const cleanTargetPhoto = sanitizeSlimUrl(customPhoto || '');
+    const participantDetails: Conversation['participantDetails'] = {
+      [contactUid]: {
+        displayName: name,
+        username: uName,
+        photoURL: cleanTargetPhoto,
+        bio: customBio || 'Available on ERROREX'
+      },
+      [myId]: {
+        displayName: myDisplayName,
+        username: myUsername,
+        photoURL: myPhoto,
+        bio: myBio,
+        privacy: myPrivacy
+      }
+    };
 
     const newConv: Conversation = {
       id,
       participants: [myId, contactUid],
-      participantDetails: {
-        [contactUid]: {
-          displayName: name,
-          username: uName,
-          photoURL: customPhoto || '',
-          bio: customBio || 'Available on ERROREX'
-        },
-        [myId]: {
-          displayName: myDisplayName,
-          username: myUsername,
-          photoURL: myPhoto,
-          bio: myBio,
-          privacy: myPrivacy
-        }
-      },
+      participantDetails,
       isGroup,
       groupName: isGroup ? name : undefined,
-      lastMessageText: 'Conversation started',
+      lastMessageText: 'Encrypted dialogue ready',
       lastMessageSenderId: myId,
       lastMessageAt: nowIso,
       createdAt: nowIso,
@@ -1836,16 +1859,27 @@ export const chatStore = {
     allConvs.unshift(newConv);
     this.saveConversations(allConvs);
 
-    // Ensure parent conversation row hits Supabase BEFORE initial system message
-    upsertSupabaseConversation(newConv).then(() => {
-      this.sendMessage(id, 'system', name, `Private dialogue started with ${name} (@${uName}).`);
-    });
+    if (!isGroup && resolvedTargetUid) {
+      enqueueConversationOp(id, () =>
+        apiRequest<{ conversation: Conversation }>('/api/conversations', {
+          method: 'POST',
+          body: JSON.stringify({ isGroup: false, targetUid: resolvedTargetUid })
+        })
+      )
+        .then(res => {
+          if (res?.conversation) {
+            const list = this.getAllConversations().map(c => (c.id === id ? res.conversation : c));
+            this.saveConversations(list);
+          }
+        })
+        .catch(() => {});
+    }
 
     this.addContact({
       name,
       username: uName,
       bio: customBio || 'Encrypted ERROREX Contact',
-      photoURL: customPhoto
+      photoURL: cleanTargetPhoto
     });
 
     return newConv;
@@ -1865,12 +1899,16 @@ export const chatStore = {
     }
     const convs = this.getAllConversations().filter(c => c.id !== conversationId);
     this.saveConversations(convs);
-    deleteSupabaseConversation(conversationId);
+    this.removeGroupFromPublicCache(conversationId);
     try {
       localStorage.removeItem(MESSAGES_STORAGE_KEY_PREFIX + conversationId);
     } catch {
       // quiet
     }
+
+    apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'DELETE'
+    }).catch(() => {});
   },
 
   togglePin(conversationId: string): boolean {
@@ -1879,6 +1917,10 @@ export const chatStore = {
     if (!conv) return false;
     conv.isPinned = !conv.isPinned;
     this.saveConversations([...convs]);
+    apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/prefs`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isPinned: conv.isPinned })
+    }).catch(() => {});
     return Boolean(conv.isPinned);
   },
 
@@ -1888,6 +1930,10 @@ export const chatStore = {
     if (!conv) return false;
     conv.isMuted = !conv.isMuted;
     this.saveConversations([...convs]);
+    apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/prefs`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isMuted: conv.isMuted })
+    }).catch(() => {});
     return Boolean(conv.isMuted);
   },
 
@@ -1897,6 +1943,10 @@ export const chatStore = {
     if (!conv) return false;
     conv.isArchived = !conv.isArchived;
     this.saveConversations([...convs]);
+    apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/prefs`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isArchived: conv.isArchived })
+    }).catch(() => {});
     return Boolean(conv.isArchived);
   },
 
@@ -1906,6 +1956,10 @@ export const chatStore = {
     if (!conv) return false;
     conv.isBlocked = !conv.isBlocked;
     this.saveConversations([...convs]);
+    apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/prefs`, {
+      method: 'PATCH',
+      body: JSON.stringify({ isBlocked: conv.isBlocked })
+    }).catch(() => {});
     return Boolean(conv.isBlocked);
   },
 
@@ -1913,9 +1967,7 @@ export const chatStore = {
   getContacts(): ContactItem[] {
     try {
       const saved = localStorage.getItem(CONTACTS_STORAGE_KEY);
-      if (saved) {
-        return JSON.parse(saved);
-      }
+      if (saved) return JSON.parse(saved);
     } catch (e) {
       console.warn('Could not read contacts:', e);
     }
@@ -1983,9 +2035,7 @@ export const chatStore = {
     };
     try {
       const saved = localStorage.getItem(PRIVACY_STORAGE_KEY);
-      if (saved) {
-        return { ...defaults, ...JSON.parse(saved) };
-      }
+      if (saved) return { ...defaults, ...JSON.parse(saved) };
     } catch (e) {
       console.warn('Could not read privacy settings:', e);
     }
@@ -2002,31 +2052,10 @@ export const chatStore = {
         updatedAt: new Date().toISOString()
       };
       localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(updatedProfile));
-
-      // Mirror privacy into conversation participantDetails so peers reflect changes immediately
-      const allConvs = this.getAllConversations();
-      let convsDirty = false;
-      allConvs.forEach(c => {
-        if (c.participants.includes(currentProfile.uid)) {
-          c.participantDetails = {
-            ...(c.participantDetails || {}),
-            [currentProfile.uid]: {
-              ...(c.participantDetails?.[currentProfile.uid] || {
-                displayName: currentProfile.displayName,
-                username: currentProfile.username
-              }),
-              privacy: settings
-            }
-          };
-          convsDirty = true;
-          if (typeof navigator === 'undefined' || navigator.onLine) {
-            upsertSupabaseConversation(c).catch(() => {});
-          }
-        }
-      });
-      if (convsDirty) {
-        localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(allConvs));
-      }
+      apiRequest('/api/users/me', {
+        method: 'PATCH',
+        body: JSON.stringify({ privacySettings: settings })
+      }).catch(() => {});
     }
     notifyListeners();
   },
@@ -2062,7 +2091,7 @@ export const chatStore = {
     const current = this.getUserProfile();
     const isOwner = isPermanentOwnerAccount({
       uid: profileUpdates.uid !== undefined ? profileUpdates.uid : current.uid,
-      email: profileUpdates.email !== undefined ? profileUpdates.email : current.email,
+      role: profileUpdates.role !== undefined ? profileUpdates.role : current.role,
       isPermanentOwner:
         profileUpdates.isPermanentOwner !== undefined
           ? profileUpdates.isPermanentOwner
@@ -2072,7 +2101,9 @@ export const chatStore = {
       ...current,
       uid: profileUpdates.uid !== undefined ? profileUpdates.uid : current.uid,
       email: profileUpdates.email !== undefined ? profileUpdates.email : current.email,
+      role: profileUpdates.role !== undefined ? profileUpdates.role : current.role,
       isPermanentOwner: isOwner,
+      hasPin: profileUpdates.hasPin !== undefined ? profileUpdates.hasPin : current.hasPin,
       displayName: profileUpdates.displayName !== undefined ? profileUpdates.displayName : current.displayName,
       bio: profileUpdates.bio !== undefined ? profileUpdates.bio : current.bio,
       photoURL: profileUpdates.photoURL !== undefined ? profileUpdates.photoURL : current.photoURL,
@@ -2094,7 +2125,7 @@ export const chatStore = {
               ...(c.participantDetails?.[updated.uid] || {}),
               displayName: updated.displayName,
               username: updated.username,
-              photoURL: updated.photoURL || '',
+              photoURL: sanitizeSlimUrl(updated.photoURL || ''),
               bio: updated.bio || '',
               privacy: updated.privacySettings || this.getPrivacySettings(),
               isPermanentOwner: isOwner
@@ -2135,4 +2166,3 @@ export const chatStore = {
     notifyListeners();
   }
 };
-
