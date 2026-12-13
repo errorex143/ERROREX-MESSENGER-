@@ -9,7 +9,6 @@ import { ErrorexAiView } from './ErrorexAiView';
 import { ProfileView } from './ProfileView';
 import { SettingsView } from './SettingsView';
 import { SettingsModal } from './SettingsModal';
-import { AdminDashboard } from './AdminDashboard';
 import { Conversation, UserProfile } from '../../types';
 import { chatStore } from '../../lib/chatStore';
 import {
@@ -1133,8 +1132,6 @@ export const MessengerDashboard: React.FC = () => {
         {/* Settings View (3 modes, 8 luxury colors, WhatsApp privacy, Secret PIN) */}
         {activeTab === 'settings' && <SettingsView />}
 
-        {/* Admin Dashboard (strictly server-enforced; shown only for admin accounts) */}
-        {activeTab === 'admin' && userProfile?.role === 'admin' && <AdminDashboard />}
         </div>
         </div>
       </div>

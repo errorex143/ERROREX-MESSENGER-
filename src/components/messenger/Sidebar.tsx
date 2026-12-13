@@ -11,7 +11,6 @@ import {
   Lock,
   LogOut,
   Bot,
-  ShieldCheck
 } from 'lucide-react';
 
 export type MessengerTab =
@@ -26,7 +25,7 @@ export type MessengerTab =
   | 'notifications'
   | 'profile'
   | 'settings'
-  | 'admin';
+;
 
 interface SidebarProps {
   activeTab: MessengerTab;
@@ -46,7 +45,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSettingsModal
 }) => {
   const { userProfile, lockMessenger, logout } = useAuth();
-  const isAdmin = userProfile?.role === 'admin';
 
   const navItems: Array<{
     id: MessengerTab;
@@ -59,7 +57,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'contacts', label: 'Contacts & Circle', mobileLabel: 'Contacts', icon: Users, badge: pendingRequestsCount },
     { id: 'status', label: 'Status & Groups', mobileLabel: 'Status', icon: Sparkles, badge: unreadGroupsCount },
     { id: 'errorex_ai', label: 'ERROREX AI', mobileLabel: 'AI', icon: Bot },
-    ...(isAdmin ? [{ id: 'admin' as MessengerTab, label: 'Admin Panel', mobileLabel: 'Admin', icon: ShieldCheck }] : []),
     { id: 'settings', label: 'Settings', mobileLabel: 'Settings', icon: Settings }
   ];
 
@@ -191,7 +188,6 @@ export const MobileBottomNav: React.FC<SidebarProps> = ({
   onOpenSettingsModal
 }) => {
   const { userProfile } = useAuth();
-  const isAdmin = userProfile?.role === 'admin';
 
   const navItems: Array<{
     id: MessengerTab;
@@ -203,7 +199,6 @@ export const MobileBottomNav: React.FC<SidebarProps> = ({
     { id: 'contacts', label: 'Contacts', icon: Users, badge: pendingRequestsCount },
     { id: 'status', label: 'Status', icon: Sparkles, badge: unreadGroupsCount },
     { id: 'errorex_ai', label: 'AI', icon: Bot },
-    ...(isAdmin ? [{ id: 'admin' as MessengerTab, label: 'Admin', icon: ShieldCheck }] : []),
     { id: 'settings', label: 'Settings', icon: Settings }
   ];
 
@@ -211,7 +206,7 @@ export const MobileBottomNav: React.FC<SidebarProps> = ({
     <nav
       aria-label="Mobile Navigation"
       className={`md:hidden w-full bg-[var(--bg-sidebar)]/95 backdrop-blur-xl border-t border-[var(--accent-border)] grid ${
-        isAdmin ? 'grid-cols-6' : 'grid-cols-5'
+        'grid-cols-5'
       } items-center px-1 pt-1 pb-[max(0.35rem,env(safe-area-inset-bottom))] shrink-0 z-30 shadow-[0_-8px_24px_rgba(0,0,0,0.12)] select-none`}
     >
       {navItems.map(item => {
